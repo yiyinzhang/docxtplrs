@@ -152,6 +152,8 @@ def test_get_xml_contains_body():
     tpl = DocxTemplate(io.BytesIO(make_docx(tp("hello"))))
     xml = tpl.get_xml()
     assert "hello" in xml
+    # body element only, like docxtpl
+    assert xml.startswith("<w:body") and xml.endswith("</w:body>")
 
 
 def test_get_docx_bytes_roundtrip():

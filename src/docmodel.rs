@@ -1803,8 +1803,10 @@ core_prop! {
     revision / set_revision => "revision",
     subject / set_subject => "subject",
     title / set_title => "title",
+    version / set_version => "version",
     created / set_created => "created",
     modified / set_modified => "modified",
+    last_printed / set_last_printed => "last_printed",
 }
 
 // ---------------- Document facade ----------------
@@ -1926,6 +1928,18 @@ impl PyDocument {
         }
     }
 
+    /// Mapping over the document's custom properties (docProps/custom.xml),
+    /// the docxcompose CustomProperties equivalent.
+    #[getter]
+    pub fn custom_properties(&self, py: Python<'_>) -> PyResult<Py<crate::pyclasses::PyCustomProperties>> {
+        Py::new(
+            py,
+            crate::pyclasses::PyCustomProperties {
+                tpl: self.tpl.clone_ref(py),
+            },
+        )
+    }
+
     #[getter]
     pub fn comments(&self, py: Python<'_>) -> crate::doccomments::PyComments {
         crate::doccomments::PyComments {
@@ -1945,8 +1959,16 @@ impl PyDocument {
             .collect()
     }
 
-    pub fn save(&self, py: Python<'_>, filename: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.tpl.bind(py).borrow().save(py, filename)
+    /// Save the document (docxtpl save; extra args accepted and ignored).
+    #[pyo3(signature = (filename, *_args, **_kwargs))]
+    pub fn save(
+        &self,
+        py: Python<'_>,
+        filename: &Bound<'_, PyAny>,
+        _args: &Bound<'_, pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<()> {
+        self.tpl.bind(py).borrow().save(py, filename, _args, _kwargs)
     }
 
     /// Append a paragraph to the document (python-docx add_paragraph).

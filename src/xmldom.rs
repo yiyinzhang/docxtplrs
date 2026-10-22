@@ -397,6 +397,44 @@ impl Document {
     }
 }
 
+/// Serialize only the `w:body` element of a wordprocessingml document part
+/// (docxtpl get_xml returns `docx._element.body`). Like an lxml
+/// serialization of a subtree, the namespace declarations in scope (from the
+/// document root) are repeated on the body element so the result stays
+/// well-formed on its own.
+pub fn body_element_xml(xml: &str) -> Option<String> {
+    let dom = Document::parse(xml).ok()?;
+    let body = dom.root.find("w:body")?;
+    let mut body = body.clone();
+    let mut ns_attrs: Vec<(Name, String)> = Vec::new();
+    for (k, v) in &dom.root.attrs {
+        if k.as_str().starts_with("xmlns") && body.get_attr(k.as_str()).is_none() {
+            ns_attrs.push((k.clone(), v.clone()));
+        }
+    }
+    ns_attrs.append(&mut body.attrs);
+    body.attrs = ns_attrs;
+    let mut out = String::new();
+    body.serialize(&mut out);
+    Some(out)
+}
+
+/// Inner xml of the `w:body` element (body tags stripped) with any `w:sectPr`
+/// removed (docxtpl Subdoc._get_xml).
+pub fn body_inner_xml(xml: &str) -> Option<String> {
+    let dom = Document::parse(xml).ok()?;
+    let body = dom.root.find("w:body")?;
+    let mut out = String::new();
+    for c in &body.children {
+        match c {
+            Node::Elem(e) if e.name == "w:sectPr" => {}
+            Node::Elem(e) => e.serialize(&mut out),
+            Node::Text(t) => escape_text(t, &mut out),
+        }
+    }
+    Some(out)
+}
+
 /// A new XML declaration helper (unused warnings guard)
 #[allow(dead_code)]
 pub fn decl(version: &str, encoding: &str, standalone: bool) -> String {
@@ -747,5 +785,23 @@ mod tests {
     #[test]
     fn test_decl_without_standalone() {
         assert_eq!(decl("1.0", "UTF-8", false), r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    }
+
+    #[test]
+    fn test_body_element_xml_carries_namespaces() {
+        let xml = "<?xml version=\"1.0\"?><w:document xmlns:w=\"urn:w\" xmlns:r=\"urn:r\"><w:body><w:p/></w:body></w:document>";
+        let out = body_element_xml(xml).unwrap();
+        assert_eq!(
+            out,
+            "<w:body xmlns:w=\"urn:w\" xmlns:r=\"urn:r\"><w:p/></w:body>"
+        );
+        assert!(body_element_xml("<w:document/>").is_none());
+    }
+
+    #[test]
+    fn test_body_inner_xml_strips_body_and_sectpr() {
+        let xml = "<w:document xmlns:w=\"urn:w\"><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p><w:sectPr><w:pgSz/></w:sectPr></w:body></w:document>";
+        let out = body_inner_xml(xml).unwrap();
+        assert_eq!(out, "<w:p><w:r><w:t>hi</w:t></w:r></w:p>");
     }
 }

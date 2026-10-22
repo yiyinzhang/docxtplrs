@@ -37,6 +37,12 @@ pub struct SubdocOpts {
     /// copy the subdoc's default paragraph style properties onto unstyled
     /// runs/paragraphs (docxcompose preserve_styles=True)
     pub retain_default_formatting: bool,
+    /// docxcompose preserve_styles=True style merge: conflicting styles are
+    /// copied with `increment_name`-suffixed ids/names and equivalent styles
+    /// (ignoring w:name/w:rsid) are reused instead of copied, tracked across
+    /// merges via `TplCore::preserved_styles`. false keeps the legacy `X_1`
+    /// renaming used by the render pipeline.
+    pub preserve_styles: bool,
 }
 
 impl SubdocOpts {
@@ -47,6 +53,7 @@ impl SubdocOpts {
             dissolve_property_fields: true,
             map_styles_by_name: false,
             retain_default_formatting: false,
+            preserve_styles: false,
         }
     }
 }
@@ -239,7 +246,7 @@ pub(crate) fn subdoc_xml_info_opts(
         + en_content.is_some() as usize
         + c_content.is_some() as usize;
     if extras == 0 {
-        style_renames = merge_styles(tpl, &sub_pkg, &mut body_xml, opts.map_styles_by_name)?;
+        style_renames = merge_styles(tpl, &sub_pkg, &mut body_xml, opts)?;
         body_xml = merge_numbering(tpl, &sub_pkg, body_xml, &style_renames)?;
     } else {
         let hf_contents: Vec<String> = {
@@ -266,7 +273,7 @@ pub(crate) fn subdoc_xml_info_opts(
             joined.push_str(HF_PART_SEP);
             joined.push_str(c);
         }
-        style_renames = merge_styles(tpl, &sub_pkg, &mut joined, opts.map_styles_by_name)?;
+        style_renames = merge_styles(tpl, &sub_pkg, &mut joined, opts)?;
         joined = merge_numbering(tpl, &sub_pkg, joined, &style_renames)?;
         let mut segs = joined.split(HF_PART_SEP);
         body_xml = segs.next().unwrap_or_default().to_string();
@@ -818,17 +825,22 @@ fn sub_content_type_override(pkg: &Package, part_name: &str) -> Option<String> {
 // ---------------- styles ----------------
 
 /// Merge styles referenced by the subdoc body. Conflicting style definitions
-/// are renamed (like docxcompose preserve_styles=True) and references
-/// updated — unless `map_by_name` is set (docxcompose preserve_styles=False):
-/// then references to a style whose name exists in the master are retargeted
-/// to the master's style id and the subdoc's definition is not copied.
-/// Returns the map of renamed style ids (old -> new).
+/// are renamed and references updated — unless `opts.map_styles_by_name` is
+/// set (docxcompose preserve_styles=False): then references to a style whose
+/// name exists in the master are retargeted to the master's style id and the
+/// subdoc's definition is not copied. With `opts.preserve_styles` (docxcompose
+/// preserve_styles=True) the rename uses `increment_name` suffixes for both
+/// the style id and its w:name, and an equivalent style already in the master
+/// (ignoring w:name/w:rsid; previously preserved copies included) is reused
+/// instead of copying. Without it, the legacy `X_1` renaming of the render
+/// pipeline is kept. Returns the map of renamed style ids (old -> new).
 fn merge_styles(
     tpl: &mut TplCore,
     sub: &Package,
     body_xml: &mut String,
-    map_by_name: bool,
+    opts: SubdocOpts,
 ) -> Result<HashMap<String, String>, String> {
+    let map_by_name = opts.map_styles_by_name;
     let mut renames: HashMap<String, String> = HashMap::new();
     let Some(sub_styles_xml) = sub.get_string("word/styles.xml") else {
         return Ok(renames);
@@ -895,17 +907,26 @@ fn merge_styles(
 
     // decide renames for conflicting definitions
     let existing_ids: HashSet<String> = master_by_id.keys().cloned().collect();
-    if map_by_name {
-        // docxcompose preserve_styles=False: style ids are language-specific
-        // but names are not, so references are mapped through the style name
-        // to the master's style id; a style whose id the master already has
-        // is not copied either (the master's definition wins)
-        let mut master_by_name: HashMap<&str, &str> = HashMap::new();
+    let mut master_by_name: HashMap<&str, &str> = HashMap::new();
+    if map_by_name || opts.preserve_styles {
         for mst in &master_styles {
             if let (Some(id), Some(name)) = (mst.get_attr("w:styleId"), style_name(mst)) {
                 master_by_name.entry(name).or_insert(id);
             }
         }
+    }
+    // style ids absorbed by an equivalent master style (no copy is appended)
+    let mut absorbed: HashSet<String> = HashSet::new();
+    // new style id -> new w:name for renamed copies (docxcompose renames both)
+    let mut rename_names: HashMap<String, String> = HashMap::new();
+    // docxcompose Composer._preserved_styles, updated only in the preserve
+    // branch and written back to the TplCore at the end
+    let mut preserved_state: Option<HashMap<String, Vec<String>>> = None;
+    if map_by_name {
+        // docxcompose preserve_styles=False: style ids are language-specific
+        // but names are not, so references are mapped through the style name
+        // to the master's style id; a style whose id the master already has
+        // is not copied either (the master's definition wins)
         for st in &sub_styles {
             let Some(id) = st.get_attr("w:styleId").map(|s| s.to_string()) else {
                 continue;
@@ -917,6 +938,85 @@ fn merge_styles(
                 renames.insert(id, mid.to_string());
             }
         }
+    } else if opts.preserve_styles {
+        // docxcompose preserve_styles=True: the subdoc's style is compared
+        // (ignoring w:name/w:rsid) with the master's same-named style (its id
+        // found through the style name, like docxcompose mapped_style_id) and
+        // with copies preserved by earlier merges; an equivalent style is
+        // reused, otherwise a copy with an increment_name-suffixed id/name is
+        // appended
+        let mut preserved = tpl.preserved_styles.clone();
+        // master ids including the copies appended by this merge
+        // (docxcompose refreshes our_style_ids after each append)
+        let mut taken_ids: HashSet<String> = existing_ids.clone();
+        // one decision per master-side style id per merge (docxcompose
+        // _current_preserved_styles); the bool marks an equivalent-style
+        // match (style absorbed, no copy appended)
+        let mut current: HashMap<String, (String, bool)> = HashMap::new();
+        for st in &sub_styles {
+            let Some(id) = st.get_attr("w:styleId").map(|s| s.to_string()) else {
+                continue;
+            };
+            if !referenced.contains(&id) {
+                continue;
+            }
+            let our_id = style_name(st)
+                .and_then(|n| master_by_name.get(n))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| id.clone());
+            if !taken_ids.contains(&our_id) {
+                continue; // no conflict: the style is copied as-is below
+            }
+            if let Some((target, is_match)) = current.get(&our_id) {
+                renames.insert(id.clone(), target.clone());
+                if *is_match {
+                    absorbed.insert(id);
+                }
+                continue;
+            }
+            let candidates = preserved
+                .get(&our_id)
+                .cloned()
+                .unwrap_or_else(|| vec![our_id.clone()]);
+            let mut matched: Option<String> = None;
+            for pid in &candidates {
+                if let Some(pel) = master_by_id.get(pid) {
+                    if xml_elements_equal(st, pel, &IGNORED_STYLE_TAGS) {
+                        matched = Some(pid.clone());
+                        break;
+                    }
+                }
+            }
+            let is_match = matched.is_some();
+            let target = match matched {
+                Some(m) => m,
+                None => {
+                    let mut new_id = increment_name(&our_id);
+                    let mut new_name = style_name(st).map(increment_name);
+                    while taken_ids.contains(&new_id) {
+                        new_id = increment_name(&new_id);
+                        if let Some(n) = &mut new_name {
+                            *n = increment_name(n);
+                        }
+                    }
+                    taken_ids.insert(new_id.clone());
+                    if let Some(n) = new_name {
+                        rename_names.insert(new_id.clone(), n);
+                    }
+                    preserved
+                        .entry(our_id.clone())
+                        .or_insert_with(|| vec![our_id.clone()])
+                        .push(new_id.clone());
+                    new_id
+                }
+            };
+            current.insert(our_id, (target.clone(), is_match));
+            renames.insert(id.clone(), target);
+            if is_match {
+                absorbed.insert(id);
+            }
+        }
+        preserved_state = Some(preserved);
     } else {
         for st in &sub_styles {
             let Some(id) = st.get_attr("w:styleId").map(|s| s.to_string()) else {
@@ -973,12 +1073,20 @@ fn merge_styles(
         if renames.contains_key(&id) && map_by_name {
             continue; // absorbed by the master's same-named style
         }
+        if absorbed.contains(&id) {
+            continue; // equivalent style already present in the master
+        }
         if existing_ids.contains(&id) && !renames.contains_key(&id) {
             continue; // identical definition already present
         }
         let mut st = (*st).clone();
         if let Some(new_id) = renames.get(&id) {
             st.set_attr("w:styleId", new_id);
+            if let Some(new_name) = rename_names.get(new_id) {
+                if let Some(name_el) = st.find_mut("w:name") {
+                    name_el.set_attr("w:val", new_name);
+                }
+            }
         }
         // remap internal references
         for tag in ["w:basedOn", "w:link", "w:next"] {
@@ -999,6 +1107,9 @@ fn merge_styles(
         pkg.set("word/styles.xml", xml.into_bytes());
         tpl.invalidate_part("word/styles.xml");
     }
+    if let Some(preserved) = preserved_state {
+        tpl.preserved_styles = preserved;
+    }
     Ok(renames)
 }
 
@@ -1010,6 +1121,78 @@ fn elements_equivalent(a: &Element, b: &Element) -> bool {
     a.serialize(&mut sa);
     b.serialize(&mut sb);
     sa == sb
+}
+
+/// Tags ignored when comparing style definitions for equivalence
+/// (docxcompose IGNORED_STYLE_TAGS).
+const IGNORED_STYLE_TAGS: [&str; 2] = ["w:name", "w:rsid"];
+
+/// docxcompose utils.increment_name: the trailing "_" -separated segment is
+/// incremented when it is an integer ("Heading_1" -> "Heading_2"), otherwise
+/// "_1" is appended ("Heading" -> "Heading_1", "Heading1" -> "Heading1_1").
+fn increment_name(name: &str) -> String {
+    let last = match name.rsplit('_').next() {
+        Some(l) if !l.is_empty() => l,
+        _ => return format!("{}_1", name),
+    };
+    match last.trim().parse::<i64>() {
+        Ok(n) => format!("{}{}", &name[..name.len() - last.len()], n + 1),
+        Err(_) => format!("{}_1", name),
+    }
+}
+
+/// docxcompose utils.xml_element_signature: a canonical recursive
+/// representation of an element. The root element's own tag/attributes/text
+/// are ignored; child order and attribute order are irrelevant; text is
+/// stripped; elements with an ignored tag are skipped at any depth.
+fn xml_element_signature(el: &Element, ignored: &[&str], is_root: bool) -> String {
+    let mut out = String::new();
+    if !is_root {
+        out.push_str(el.name.as_str());
+        let mut attrs: Vec<(&str, &str)> = el
+            .attrs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        attrs.sort();
+        for (k, v) in attrs {
+            out.push('\u{0}');
+            out.push_str(k);
+            out.push('\u{1}');
+            out.push_str(v);
+        }
+        // text nodes before the first child element (lxml .text), stripped;
+        // later text nodes are tails and ignored (compare_tail=False)
+        let mut text = String::new();
+        for c in &el.children {
+            match c {
+                Node::Text(t) => text.push_str(t),
+                Node::Elem(_) => break,
+            }
+        }
+        out.push('\u{2}');
+        out.push_str(text.trim());
+    }
+    let mut child_sigs: Vec<String> = Vec::new();
+    for c in &el.children {
+        if let Node::Elem(e) = c {
+            if ignored.iter().any(|t| e.name == *t) {
+                continue;
+            }
+            child_sigs.push(xml_element_signature(e, ignored, false));
+        }
+    }
+    child_sigs.sort();
+    for s in child_sigs {
+        out.push('\u{3}');
+        out.push_str(&s);
+    }
+    out
+}
+
+/// docxcompose utils.xml_elements_equal.
+fn xml_elements_equal(a: &Element, b: &Element, ignored: &[&str]) -> bool {
+    xml_element_signature(a, ignored, true) == xml_element_signature(b, ignored, true)
 }
 
 fn collect_style_elems<'a>(el: &'a Element, out: &mut Vec<&'a Element>) {
@@ -1056,28 +1239,18 @@ fn retain_formatting_from_default_styles(
             let mut master_styles: Vec<&Element> = Vec::new();
             collect_style_elems(&master_dom.root, &mut master_styles);
             if let Some(mds) = master_styles.iter().find(|e| is_default_paragraph_style(e)) {
-                if elements_equivalent(default_style, mds) {
+                if xml_elements_equal(default_style, mds, &[]) {
                     return Ok(body_xml);
                 }
             }
         }
     }
 
-    let child_elems = |parent: Option<&Element>| -> Vec<Element> {
-        parent
-            .map(|p| {
-                p.children
-                    .iter()
-                    .filter_map(|c| match c {
-                        Node::Elem(e) => Some(e.clone()),
-                        Node::Text(_) => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let run_props = child_elems(default_style.find("w:rPr"));
-    let para_props = child_elems(default_style.find("w:pPr"));
+    // docxcompose takes `.//w:rPr/*` / `.//w:pPr/*`: the children of ALL
+    // descendant rPr/pPr elements of the style, including nested ones (e.g.
+    // the paragraph-mark run properties inside w:pPr)
+    let run_props = descendant_prop_children(default_style, "w:rPr");
+    let para_props = descendant_prop_children(default_style, "w:pPr");
     if run_props.is_empty() && para_props.is_empty() {
         return Ok(body_xml);
     }
@@ -1146,36 +1319,35 @@ fn retain_apply(el: &mut Element, pstyle: Option<String>, ctx: &RetainCtx) {
             }
         }
     }
-    if el.name == "w:r" && !ctx.run_props.is_empty() {
-        if el.find("w:rPr").is_none() {
-            el.children.insert(0, Node::Elem(Element::new("w:rPr")));
-        }
-        if let Some(rpr) = el.find_mut("w:rPr") {
-            if rpr.find("w:rStyle").is_none() {
-                // properties already defined by the ancestor paragraph's
-                // style are not added (they win over the default style)
-                let from_style: HashSet<&str> = pstyle
-                    .as_deref()
-                    .and_then(|id| ctx.style_by_id.get(id))
-                    .map(|st| {
-                        let mut s = HashSet::new();
-                        for tag in ["w:rPr", "w:pPr"] {
-                            if let Some(x) = st.find(tag) {
-                                for c in &x.children {
-                                    if let Node::Elem(e) = c {
-                                        s.insert(e.name.as_str());
-                                    }
-                                }
+    // docxcompose: `.//w:r[not(w:rPr)]` gets an empty w:rPr inserted, then
+    // EVERY w:rPr without w:rStyle (including nested paragraph-mark rPr)
+    // receives the default style's run properties
+    if el.name == "w:r" && !ctx.run_props.is_empty() && el.find("w:rPr").is_none() {
+        el.children.insert(0, Node::Elem(Element::new("w:rPr")));
+    }
+    if el.name == "w:rPr" && !ctx.run_props.is_empty() && el.find("w:rStyle").is_none() {
+        // properties already defined by the ancestor paragraph's
+        // style are not added (they win over the default style)
+        let from_style: HashSet<&str> = pstyle
+            .as_deref()
+            .and_then(|id| ctx.style_by_id.get(id))
+            .map(|st| {
+                let mut s = HashSet::new();
+                for tag in ["w:rPr", "w:pPr"] {
+                    if let Some(x) = st.find(tag) {
+                        for c in &x.children {
+                            if let Node::Elem(e) = c {
+                                s.insert(e.name.as_str());
                             }
                         }
-                        s
-                    })
-                    .unwrap_or_default();
-                for rp in ctx.run_props {
-                    if !from_style.contains(rp.name.as_str()) {
-                        rpr.children.push(Node::Elem(rp.clone()));
                     }
                 }
+                s
+            })
+            .unwrap_or_default();
+        for rp in ctx.run_props {
+            if !from_style.contains(rp.name.as_str()) {
+                el.children.push(Node::Elem(rp.clone()));
             }
         }
     }
@@ -1184,6 +1356,22 @@ fn retain_apply(el: &mut Element, pstyle: Option<String>, ctx: &RetainCtx) {
             retain_apply(e, pstyle.clone(), ctx);
         }
     }
+}
+
+/// The element children of all descendant `tag` elements, in document order
+/// (docxcompose `.//w:rPr/*` / `.//w:pPr/*`).
+fn descendant_prop_children(style: &Element, tag: &str) -> Vec<Element> {
+    let mut matches: Vec<&Element> = Vec::new();
+    style.iter_descendants(tag, &mut matches);
+    let mut out = Vec::new();
+    for m in matches {
+        for c in &m.children {
+            if let Node::Elem(e) = c {
+                out.push(e.clone());
+            }
+        }
+    }
+    out
 }
 
 // ---------------- numbering ----------------
@@ -1770,6 +1958,40 @@ mod tests {
             w.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    /// docxcompose utils.increment_name: the trailing "_" -separated segment
+    /// is incremented when it is an integer, otherwise "_1" is appended.
+    #[test]
+    fn test_increment_name() {
+        assert_eq!(increment_name("Heading"), "Heading_1");
+        assert_eq!(increment_name("Heading_1"), "Heading_2");
+        assert_eq!(increment_name("Heading_9"), "Heading_10");
+        // trailing digits without a "_" separator are NOT incremented
+        // (docxcompose quirk: increment_name splits on "_")
+        assert_eq!(increment_name("Heading1"), "Heading1_1");
+        assert_eq!(increment_name("X_1_2"), "X_1_3");
+        assert_eq!(increment_name(""), "_1");
+    }
+
+    /// docxcompose utils.xml_elements_equal: w:name/w:rsid are ignored,
+    /// child order is irrelevant, the style's own attributes too.
+    #[test]
+    fn test_xml_elements_equal_styles() {
+        let parse = |xml: &str| Document::parse(xml).unwrap().root;
+        let a = parse(
+            "<w:style xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Foo\"/><w:rPr><w:b/><w:i/></w:rPr></w:style>",
+        );
+        // different name, extra rsid, different child order, different id
+        let b = parse(
+            "<w:style xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" w:type=\"paragraph\" w:styleId=\"X_1\"><w:rsid w:val=\"00ABC\"/><w:name w:val=\"Bar\"/><w:rPr><w:i/><w:b/></w:rPr></w:style>",
+        );
+        assert!(xml_elements_equal(&a, &b, &IGNORED_STYLE_TAGS));
+        assert!(!xml_elements_equal(&a, &b, &[])); // name/rsid count without ignored tags
+        let c = parse(
+            "<w:style xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Foo\"/><w:rPr><w:b/></w:rPr></w:style>",
+        );
+        assert!(!xml_elements_equal(&a, &c, &IGNORED_STYLE_TAGS));
     }
 
     /// Binary parts (embeddings, activeX, …) must be copied verbatim: the old

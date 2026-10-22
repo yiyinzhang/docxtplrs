@@ -69,6 +69,10 @@ pub struct TplCore {
     pub custom_globals: Vec<(String, pyo3::Py<pyo3::PyAny>)>,
     #[cfg(feature = "python")]
     pub template_loader: Option<pyo3::Py<pyo3::PyAny>>,
+    /// user-registered template loader for the pure-Rust build
+    /// ({% include %}/{% import %}/{% extends %}); a python loader registered
+    /// via the python bindings takes precedence when both are set
+    pub rust_template_loader: Option<TemplateLoader>,
     /// set when a subdoc was materialized during the current render
     pub used_subdoc: bool,
     /// jinja environment options (duck-typed from jinja_env)
@@ -106,6 +110,11 @@ pub struct TplCore {
     /// master once, then advanced locally (avoids a full master scan per
     /// subdoc); reset on every render (master reloads)
     pub bookmark_next_id: Option<i64>,
+    /// docxcompose Composer._preserved_styles: master style id -> ids of the
+    /// equivalent styles (the master id itself plus copies preserved by
+    /// earlier merges); only populated by the preserve_styles merge path and
+    /// kept across Composer appends
+    pub preserved_styles: HashMap<String, Vec<String>>,
     /// cached jinja environments (one slot per autoescape mode) holding the
     /// compiled per-part templates, reused across renders while the env
     /// configuration and the patched part sources are unchanged
@@ -148,6 +157,17 @@ pub fn deferred_token(idx: usize) -> String {
     format!("\u{1}DTPLD{}\u{1}", idx)
 }
 
+/// A pure-Rust template loader: template name -> source (None = not found),
+/// backing {% include %}/{% import %}/{% extends %} without python.
+#[derive(Clone)]
+pub struct TemplateLoader(pub std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>);
+
+impl std::fmt::Debug for TemplateLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TemplateLoader(..)")
+    }
+}
+
 pub type CtxFn<'a> = dyn Fn(&mut TplCore, &str) -> Result<Value, String> + 'a;
 
 impl TplCore {
@@ -156,6 +176,41 @@ impl TplCore {
             original_bytes: template_bytes.into(),
             ..Default::default()
         }
+    }
+
+    /// Register a pure-Rust template loader (template name -> source or None),
+    /// enabling {% include %}/{% import %}/{% extends %} without the python
+    /// feature. A loader registered through the python bindings takes
+    /// precedence when both are set.
+    pub fn set_rust_template_loader<F>(&mut self, loader: F)
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
+        self.rust_template_loader = Some(TemplateLoader(std::sync::Arc::new(loader)));
+        self.env_gen += 1;
+    }
+
+    /// Remove a previously registered pure-Rust template loader.
+    pub fn clear_rust_template_loader(&mut self) {
+        if self.rust_template_loader.is_some() {
+            self.rust_template_loader = None;
+            self.env_gen += 1;
+        }
+    }
+
+    /// Convenience: register one static named template; names not matching
+    /// fall through to the previously registered loader (if any).
+    pub fn register_template(&mut self, name: &str, source: &str) {
+        let name = name.to_string();
+        let source = source.to_string();
+        let prev = self.rust_template_loader.take();
+        self.set_rust_template_loader(move |n| {
+            if n == name {
+                Some(source.clone())
+            } else {
+                prev.as_ref().and_then(|p| (p.0)(n))
+            }
+        });
     }
 
     pub fn init_docx(&mut self, reload: bool) -> Result<(), String> {
@@ -297,12 +352,18 @@ impl TplCore {
         self.package.as_mut().ok_or_else(|| "package not loaded".to_string())
     }
 
+    /// docxtpl get_xml: only the `w:body` element of word/document.xml (with
+    /// the in-scope namespace declarations repeated on it), not the whole
+    /// document part.
     pub fn get_xml(&mut self) -> Result<String, String> {
         self.init_docx(false)?;
         self.flush_parts()?;
-        self.pkg()?
+        let xml = self
+            .pkg()?
             .get_string(DOCUMENT_PART)
-            .ok_or_else(|| "word/document.xml not found".to_string())
+            .ok_or_else(|| "word/document.xml not found".to_string())?;
+        crate::xmldom::body_element_xml(&xml)
+            .ok_or_else(|| "word/document.xml has no w:body element".to_string())
     }
 
     /// Current xml string of an arbitrary package part (docxtpl get_part_xml).
@@ -400,6 +461,7 @@ impl TplCore {
         self.last_error_context.clear();
         self.next_shape_ids.clear();
         self.bookmark_next_id = None;
+        self.preserved_styles.clear();
         Ok(())
     }
 
@@ -1411,10 +1473,21 @@ pub fn make_env(autoescape: bool, core: &TplCore) -> Environment<'static> {
         let v = crate::pybridge::py_to_value_global(value);
         env.add_global(name.clone(), v);
     }
+    // template loaders backing {% include %}/{% import %}/{% extends %}:
+    // an explicitly registered python loader takes precedence over the
+    // pure-Rust one; with neither, no loader is installed
     #[cfg(feature = "python")]
     if let Some(loader) = &core.template_loader {
         let loader = pyo3::Python::attach(|py| loader.clone_ref(py));
         env.set_loader(make_py_loader(loader));
+    } else if let Some(loader) = &core.rust_template_loader {
+        let loader = loader.clone();
+        env.set_loader(move |name| Ok((loader.0)(name)));
+    }
+    #[cfg(not(feature = "python"))]
+    if let Some(loader) = &core.rust_template_loader {
+        let loader = loader.clone();
+        env.set_loader(move |name| Ok((loader.0)(name)));
     }
     env
 }
@@ -4239,5 +4312,86 @@ mod jinja_globals_tests {
         );
         // empty map renders nothing (no stray space)
         assert_eq!(render("x{{ {}|xmlattr }}y").unwrap(), "xy");
+    }
+}
+
+#[cfg(test)]
+mod rust_loader_tests {
+    use super::*;
+
+    fn render_with(core: &mut TplCore, src: &str) -> Result<String, String> {
+        let env = make_env(false, core);
+        render_xml_str_with(src, Value::from(()), &env, core)
+    }
+
+    #[test]
+    fn include_loads_through_rust_loader() {
+        let mut core = TplCore::default();
+        core.set_rust_template_loader(|name| match name {
+            "partials/x" => Some("<w:t>from-partial {{ v }}</w:t>".to_string()),
+            _ => None,
+        });
+        let env = make_env(false, &core);
+        let out = render_xml_str_with(
+            "<w:p>{% include \"partials/x\" %}</w:p>",
+            minijinja::context! { v => "42" },
+            &env,
+            &mut core,
+        )
+        .unwrap();
+        assert_eq!(out, "<w:p><w:t>from-partial 42</w:t></w:p>");
+    }
+
+    #[test]
+    fn import_loads_macros_through_rust_loader() {
+        let mut core = TplCore::default();
+        core.set_rust_template_loader(|name| match name {
+            "macros" => Some("{% macro hello(n) %}hi {{ n }}{% endmacro %}".to_string()),
+            _ => None,
+        });
+        let out = render_with(&mut core, "{% import \"macros\" as m %}{{ m.hello('bob') }}").unwrap();
+        assert_eq!(out, "hi bob");
+    }
+
+    #[test]
+    fn extends_loads_base_through_rust_loader() {
+        let mut core = TplCore::default();
+        core.set_rust_template_loader(|name| match name {
+            "base" => Some("[{% block body %}base{% endblock %}]".to_string()),
+            _ => None,
+        });
+        let out = render_with(&mut core, "{% extends \"base\" %}{% block body %}child{% endblock %}").unwrap();
+        assert_eq!(out, "[child]");
+    }
+
+    #[test]
+    fn register_template_convenience_and_missing_name() {
+        let mut core = TplCore::default();
+        core.register_template("partials/a", "AAA");
+        core.register_template("partials/b", "B{% include \"partials/a\" %}B");
+        let out = render_with(&mut core, "{% include \"partials/b\" %}").unwrap();
+        assert_eq!(out, "BAAAB");
+        // unknown template name -> TemplateNotFound
+        let err = render_with(&mut core, "{% include \"nope\" %}").unwrap_err();
+        assert!(err.contains("nope"), "{}", err);
+    }
+
+    #[test]
+    fn no_loader_include_errors() {
+        let mut core = TplCore::default();
+        assert!(render_with(&mut core, "{% include \"partials/x\" %}").is_err());
+    }
+
+    #[test]
+    fn set_and_clear_bump_env_gen() {
+        let mut core = TplCore::default();
+        let gen0 = core.env_gen;
+        core.set_rust_template_loader(|_| None);
+        assert_eq!(core.env_gen, gen0 + 1);
+        core.clear_rust_template_loader();
+        assert_eq!(core.env_gen, gen0 + 2);
+        // clearing when nothing is set is a no-op
+        core.clear_rust_template_loader();
+        assert_eq!(core.env_gen, gen0 + 2);
     }
 }

@@ -371,9 +371,12 @@ def test_template_file_path(tmp_path):
     assert DocxTemplate(path).template_file == str(path)  # PathLike
 
 
-def test_template_file_none_for_bytes_and_filelike():
-    assert DocxTemplate(make_docx(tp("x"))).template_file is None
-    assert tpl_of(tp("x")).template_file is None
+def test_template_file_keeps_bytes_and_filelike():
+    # docxtpl keeps the passed object as-is for non-path sources
+    blob = make_docx(tp("x"))
+    assert DocxTemplate(blob).template_file is blob
+    buf = io.BytesIO(blob)
+    assert DocxTemplate(buf).template_file is buf
 
 
 def test_docx_property():

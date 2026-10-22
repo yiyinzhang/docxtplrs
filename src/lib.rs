@@ -37,7 +37,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 #[pymodule]
 fn docxtplrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.3.1")?;
+    m.add("__version__", "0.3.2")?;
 
     m.add_class::<pyclasses::PyDocxTemplate>()?;
     m.add_class::<pyclasses::PyRichText>()?;
@@ -84,6 +84,7 @@ fn docxtplrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<doccomments::PyComment>()?;
     m.add_class::<pyxml::PyXmlElement>()?;
     m.add_class::<pyclasses::PyReplacementDict>()?;
+    m.add_class::<pyclasses::PyCustomProperties>()?;
 
     // aliases like docxtpl: R = RichText, RP = RichTextParagraph
     m.add("R", m.getattr("RichText")?)?;

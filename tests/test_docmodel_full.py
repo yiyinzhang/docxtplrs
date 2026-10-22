@@ -154,10 +154,12 @@ def test_core_properties_all_fields():
         "keywords": "a;b",
         "language": "zh-CN",
         "last_modified_by": "Alice",
+        "last_printed": "2024-03-04T05:06:07Z",
         "modified": "2024-02-03T04:05:06Z",
         "revision": "7",
         "subject": "topic",
         "title": "Title",
+        "version": "3",
     }
     for k, v in vals.items():
         setattr(cp, k, v)
@@ -168,6 +170,8 @@ def test_core_properties_all_fields():
     assert "<dc:creator>Bob</dc:creator>" in core_xml
     assert "<dc:title>Title</dc:title>" in core_xml
     assert "id-42" in core_xml
+    assert "<cp:version>3</cp:version>" in core_xml
+    assert "2024-03-04T05:06:07Z" in core_xml  # cp:lastPrinted
 
 
 # ---------------- paragraphs & runs ----------------

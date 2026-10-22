@@ -7,7 +7,7 @@ use crate::richtext::{self, TextProps};
 use crate::template::TplCore;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PySet};
+use pyo3::types::{PyBytes, PyDict, PyList, PySet, PyTuple};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -184,9 +184,10 @@ pub struct PyDocxTemplate {
     pub core: RefCell<TplCore>,
     /// cached document facade for __getattr__ delegation
     doc: RefCell<Option<Py<crate::docmodel::PyDocument>>>,
-    /// template source path when constructed from a path (docxtpl
-    /// template_file); None for bytes / file-like sources
-    template_file: Option<String>,
+    /// template source given at construction (docxtpl template_file): the
+    /// path string for path/PathLike sources, the original Python object for
+    /// bytes / file-like sources
+    template_file: Option<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -203,16 +204,23 @@ impl PyDocxTemplate {
     #[new]
     fn new(template_file: &Bound<'_, PyAny>) -> PyResult<Self> {
         let bytes = read_bytes_source(template_file)?;
+        // docxtpl keeps the passed object as-is; here paths (str/PathLike)
+        // are normalized to their path string, anything else (bytes,
+        // file-like) keeps the original Python object.
         let path = template_file.extract::<String>().ok().or_else(|| {
             template_file
                 .call_method0("__fspath__")
                 .ok()
                 .and_then(|f| f.extract::<String>().ok())
         });
+        let stored = match path {
+            Some(p) => p.into_pyobject(template_file.py())?.into_any().unbind(),
+            None => template_file.clone().unbind(),
+        };
         Ok(PyDocxTemplate {
             core: RefCell::new(TplCore::new(bytes)),
             doc: RefCell::new(None),
-            template_file: path,
+            template_file: Some(stored),
         })
     }
 
@@ -358,7 +366,17 @@ impl PyDocxTemplate {
     }
 
     /// Save the rendered (or media-replaced) docx to a path or file-like object.
-    pub fn save(&self, py: Python<'_>, filename: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// Extra positional/keyword arguments are accepted for signature
+    /// compatibility with docxtpl (which forwards them to python-docx) and
+    /// ignored.
+    #[pyo3(signature = (filename, *_args, **_kwargs))]
+    pub fn save(
+        &self,
+        py: Python<'_>,
+        filename: &Bound<'_, PyAny>,
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
         // zip compression is pure Rust: run it detached from the GIL
         let core = AssertSend(&self.core);
         let bytes = py
@@ -564,6 +582,14 @@ impl PyDocxTemplate {
         crate::docmodel::PyDocument { tpl: slf }.core_properties(py)
     }
 
+    /// Mapping over the document's custom properties (docProps/custom.xml),
+    /// the docxcompose CustomProperties equivalent. Values round-trip typed
+    /// (str/bool/int/float/datetime).
+    #[getter]
+    fn custom_properties(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyCustomProperties>> {
+        Py::new(py, PyCustomProperties { tpl: slf })
+    }
+
     #[getter]
     fn inline_shapes(slf: Py<Self>, py: Python<'_>) -> Vec<crate::docmodel::PyInlineShape> {
         crate::docmodel::PyDocument { tpl: slf }.inline_shapes(py)
@@ -627,11 +653,12 @@ impl PyDocxTemplate {
     // take and return plain XML strings (and part names as zip paths),
     // matching the existing get_xml/write_xml style of this library.
 
-    /// Template source path given at construction time (docxtpl
-    /// template_file); None when constructed from bytes or a file-like.
+    /// Template source given at construction time (docxtpl template_file):
+    /// the path string for path/PathLike sources, the original object
+    /// (bytes / file-like) otherwise.
     #[getter]
-    fn template_file(&self) -> Option<String> {
-        self.template_file.clone()
+    fn template_file(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.template_file.as_ref().map(|o| o.clone_ref(py))
     }
 
     /// The document facade; equivalent to get_docx() (docxtpl `docx`,
@@ -1514,20 +1541,14 @@ fn edit_block<R>(
     Ok(f(block))
 }
 
-/// Build a read-only PyDocument facade over the subdoc's current content
-/// (the delegation target of docxtpl's Subdoc.__getattr__ and its `docx`
-/// attribute). A subdoc created from a file/bytes is wrapped directly; a
-/// bound (builder) subdoc serializes its accumulated blocks into a minimal
-/// document (pictures are embedded into that document's package).
-fn subdoc_docx(slf: &Py<PySubdoc>, py: Python<'_>) -> PyResult<Py<crate::docmodel::PyDocument>> {
-    let (bytes, blocks) = {
-        let sd = slf.bind(py).borrow();
-        let blocks = sd.blocks.borrow().clone();
-        (sd.bytes.clone(), blocks)
-    };
-    let core = match bytes {
-        // file-based subdoc: facade over the source document
-        Some(b) => TplCore::new(b),
+/// Build a TplCore over the subdoc's current content. A subdoc created from
+/// a file/bytes is wrapped directly; a bound (builder) subdoc serializes its
+/// accumulated blocks into a minimal document (pictures are embedded into
+/// that document's package).
+fn subdoc_core(bytes: &Option<Vec<u8>>, blocks: &[crate::subdocbuilder::Block]) -> PyResult<TplCore> {
+    match bytes {
+        // file-based subdoc: the source document
+        Some(b) => Ok(TplCore::new(b.clone())),
         None => {
             let mut core = TplCore::new(crate::package::minimal_docx(""));
             if !blocks.is_empty() {
@@ -1535,7 +1556,7 @@ fn subdoc_docx(slf: &Py<PySubdoc>, py: Python<'_>) -> PyResult<Py<crate::docmode
                 let body = crate::subdocbuilder::serialize_blocks(
                     &mut core,
                     crate::template::DOCUMENT_PART,
-                    &blocks,
+                    blocks,
                 )
                 .map_err(to_pyerr)?;
                 let xml = format!(
@@ -1548,9 +1569,22 @@ fn subdoc_docx(slf: &Py<PySubdoc>, py: Python<'_>) -> PyResult<Py<crate::docmode
                     .set(crate::template::DOCUMENT_PART, xml.into_bytes());
                 core.invalidate_doc();
             }
-            core
+            Ok(core)
         }
+    }
+}
+
+/// Build a read-only PyDocument facade over the subdoc's current content
+/// (the delegation target of docxtpl's Subdoc.__getattr__ and its `subdocx`
+/// attribute). Rebuilt on each access, so programmatically added content is
+/// reflected.
+fn subdoc_docx(slf: &Py<PySubdoc>, py: Python<'_>) -> PyResult<Py<crate::docmodel::PyDocument>> {
+    let (bytes, blocks) = {
+        let sd = slf.bind(py).borrow();
+        let blocks = sd.blocks.borrow().clone();
+        (sd.bytes.clone(), blocks)
     };
+    let core = subdoc_core(&bytes, &blocks)?;
     let tpl = Py::new(
         py,
         PyDocxTemplate {
@@ -1564,17 +1598,29 @@ fn subdoc_docx(slf: &Py<PySubdoc>, py: Python<'_>) -> PyResult<Py<crate::docmode
 
 #[pymethods]
 impl PySubdoc {
-    /// A read-only document facade over the subdoc's current content
-    /// (docxtpl Subdoc.docx). Rebuilt on each access, so programmatically
+    /// The master document's Document facade (docxtpl Subdoc.docx, which is
+    /// `tpl.get_docx()`).
+    #[getter]
+    fn docx(&self, py: Python<'_>) -> PyResult<Py<crate::docmodel::PyDocument>> {
+        Py::new(
+            py,
+            crate::docmodel::PyDocument {
+                tpl: self.tpl.clone_ref(py),
+            },
+        )
+    }
+
+    /// A read-only document facade over the subdoc's own current content
+    /// (docxtpl Subdoc.subdocx). Rebuilt on each access, so programmatically
     /// added content is reflected.
     #[getter]
-    fn docx(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<crate::docmodel::PyDocument>> {
+    fn subdocx(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<crate::docmodel::PyDocument>> {
         subdoc_docx(&slf, py)
     }
 
     /// Unknown attributes are delegated to a document facade over the
     /// subdoc's current content (docxtpl Subdoc.__getattr__ delegating to
-    /// the inner python-docx Document).
+    /// the inner python-docx Document `subdocx`).
     fn __getattr__(slf: Py<Self>, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         let doc = subdoc_docx(&slf, py)?;
         doc.bind(py).getattr(name).map(|o| o.unbind())
@@ -1689,13 +1735,32 @@ impl PySubdoc {
         Py::new(py, PySubTable { subdoc: slf, index })
     }
 
-    fn __str__(&self) -> String {
-        // the final xml is produced lazily during template rendering
-        String::new()
+    /// Inner xml of the subdoc's current body content (docxtpl
+    /// Subdoc.__str__: the body inner xml with any w:sectPr removed). For a
+    /// builder subdoc the accumulated blocks are serialized; for a
+    /// file-based subdoc its document.xml body content is returned. Note
+    /// that during rendering the insertion is materialized lazily by the
+    /// engine (with relationship ids remapped into the master package), so
+    /// unlike upstream this string is informational only.
+    fn subdoc_xml(&self) -> PyResult<String> {
+        let blocks = self.blocks.borrow().clone();
+        let mut core = subdoc_core(&self.bytes, &blocks)?;
+        core.init_docx(false).map_err(to_pyerr)?;
+        let xml = core
+            .package
+            .as_ref()
+            .and_then(|p| p.get_string(crate::template::DOCUMENT_PART))
+            .ok_or_else(|| to_pyerr("subdoc has no document part".into()))?;
+        crate::xmldom::body_inner_xml(&xml)
+            .ok_or_else(|| to_pyerr("subdoc document has no w:body".into()))
     }
 
-    fn __html__(&self) -> String {
-        String::new()
+    fn __str__(&self) -> PyResult<String> {
+        self.subdoc_xml()
+    }
+
+    fn __html__(&self) -> PyResult<String> {
+        self.subdoc_xml()
     }
 }
 
@@ -2451,5 +2516,221 @@ impl PyReplacementDict {
 
     fn clear(&self, py: Python<'_>) {
         self.clear_map(py);
+    }
+}
+
+
+// ---------------------------------------------------------------- CustomProperties
+
+/// Mapping over the document's custom properties (docProps/custom.xml) —
+/// the docxcompose `CustomProperties` equivalent. Values round-trip with
+/// their types: str <-> vt:lpwstr, bool <-> vt:bool, int <-> vt:i4,
+/// float <-> vt:r8, datetime.datetime <-> vt:filetime (W3CDTF).
+///
+/// Implements the Python mapping protocol: __getitem__/__setitem__/
+/// __delitem__/__contains__/__len__/__iter__, plus get/keys/values/items.
+/// Writes create docProps/custom.xml (with its content-type override and
+/// package relationship) when the document does not have one yet.
+#[pyclass(name = "CustomProperties", unsendable)]
+pub struct PyCustomProperties {
+    pub tpl: Py<PyDocxTemplate>,
+}
+
+/// Parse a W3CDTF timestamp ("YYYY-MM-DDTHH:MM:SSZ") into its components.
+/// Any timezone suffix is accepted; the value is treated as UTC (as Word
+/// writes filetime values).
+fn parse_w3cdtf(s: &str) -> Option<(i32, u8, u8, u8, u8, u8)> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let num = |i: usize, l: usize| s.get(i..i + l)?.parse::<i32>().ok();
+    let (y, mo, d, h, mi, sec) = (
+        num(0, 4)?,
+        num(5, 2)?,
+        num(8, 2)?,
+        num(11, 2)?,
+        num(14, 2)?,
+        num(17, 2)?,
+    );
+    Some((
+        y,
+        u8::try_from(mo).ok()?,
+        u8::try_from(d).ok()?,
+        u8::try_from(h).ok()?,
+        u8::try_from(mi).ok()?,
+        u8::try_from(sec).ok()?,
+    ))
+}
+
+fn custom_value_to_py(
+    py: Python<'_>,
+    value: &crate::customprops::CustomValue,
+) -> PyResult<Py<PyAny>> {
+    use crate::customprops::CustomValue as V;
+    Ok(match value {
+        V::Str(s) => s.into_pyobject(py)?.into_any().unbind(),
+        V::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+        V::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+        V::Float(f) => f.into_pyobject(py)?.into_any().unbind(),
+        V::DateTime(s) => match parse_w3cdtf(s) {
+            Some((y, mo, d, h, mi, sec)) => {
+                pyo3::types::PyDateTime::new(py, y, mo, d, h, mi, sec, 0, None)?
+                    .into_any()
+                    .unbind()
+            }
+            // unparsable timestamps are returned as their raw string
+            None => s.into_pyobject(py)?.into_any().unbind(),
+        },
+    })
+}
+
+fn custom_value_from_py(value: &Bound<'_, PyAny>) -> PyResult<crate::customprops::CustomValue> {
+    use crate::customprops::CustomValue as V;
+    use pyo3::types::{PyDateAccess, PyTimeAccess};
+    // bool before int: Python's bool is a subclass of int
+    if let Ok(b) = value.cast::<pyo3::types::PyBool>() {
+        return Ok(V::Bool(b.is_true()));
+    }
+    if let Ok(dt) = value.cast::<pyo3::types::PyDateTime>() {
+        // naive datetimes are treated as UTC
+        return Ok(V::DateTime(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            dt.get_year(),
+            dt.get_month(),
+            dt.get_day(),
+            dt.get_hour(),
+            dt.get_minute(),
+            dt.get_second()
+        )));
+    }
+    if let Ok(s) = value.extract::<String>() {
+        return Ok(V::Str(s));
+    }
+    if let Ok(i) = value.extract::<i64>() {
+        let i = i32::try_from(i).map_err(|_| {
+            PyValueError::new_err("custom property int value out of 32-bit range")
+        })?;
+        return Ok(V::Int(i));
+    }
+    if let Ok(f) = value.extract::<f64>() {
+        return Ok(V::Float(f));
+    }
+    Err(PyValueError::new_err(
+        "custom property value must be str, bool, int, float or datetime",
+    ))
+}
+
+impl PyCustomProperties {
+    fn with_pkg<R>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut crate::package::Package) -> PyResult<R>,
+    ) -> PyResult<R> {
+        let tpl = self.tpl.bind(py);
+        let tpl_ref = tpl.borrow();
+        let mut core = tpl_ref.core.borrow_mut();
+        core.init_docx(false).map_err(to_pyerr)?;
+        let pkg = core
+            .package
+            .as_mut()
+            .ok_or_else(|| to_pyerr("package not loaded".into()))?;
+        f(pkg)
+    }
+
+    fn all(&self, py: Python<'_>) -> PyResult<Vec<(String, crate::customprops::CustomValue)>> {
+        self.with_pkg(py, |pkg| Ok(crate::customprops::read_properties(pkg)))
+    }
+}
+
+#[pymethods]
+impl PyCustomProperties {
+    fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let props = self.all(py)?;
+        match props.iter().find(|(n, _)| n == name) {
+            Some((_, v)) => custom_value_to_py(py, v),
+            None => Err(pyo3::exceptions::PyKeyError::new_err(name.to_string())),
+        }
+    }
+
+    fn __setitem__(&self, py: Python<'_>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = custom_value_from_py(value)?;
+        self.with_pkg(py, |pkg| {
+            crate::customprops::set_property(pkg, name, &v).map_err(to_pyerr)
+        })
+    }
+
+    fn __delitem__(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        let deleted = self.with_pkg(py, |pkg| {
+            crate::customprops::delete_property(pkg, name).map_err(to_pyerr)
+        })?;
+        if deleted {
+            Ok(())
+        } else {
+            Err(pyo3::exceptions::PyKeyError::new_err(name.to_string()))
+        }
+    }
+
+    fn __contains__(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        Ok(self.all(py)?.iter().any(|(n, _)| n == name))
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.all(py)?.len())
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let names: Vec<String> = self.all(py)?.into_iter().map(|(n, _)| n).collect();
+        let list = PyList::new(py, names)?;
+        Ok(list.call_method0("__iter__")?.unbind())
+    }
+
+    #[pyo3(signature = (name, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        default: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let props = self.all(py)?;
+        match props.iter().find(|(n, _)| n == name) {
+            Some((_, v)) => custom_value_to_py(py, v),
+            None => match default {
+                Some(d) => Ok(d.clone().unbind()),
+                None => Ok(py.None()),
+            },
+        }
+    }
+
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let names: Vec<String> = self.all(py)?.into_iter().map(|(n, _)| n).collect();
+        Ok(PyList::new(py, names)?.unbind())
+    }
+
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let props = self.all(py)?;
+        let mut out = Vec::with_capacity(props.len());
+        for (_, v) in &props {
+            out.push(custom_value_to_py(py, v)?);
+        }
+        Ok(PyList::new(py, out)?.unbind())
+    }
+
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let props = self.all(py)?;
+        let mut out = Vec::with_capacity(props.len());
+        for (n, v) in &props {
+            out.push((n.clone(), custom_value_to_py(py, v)?));
+        }
+        Ok(PyList::new(py, out)?.unbind())
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let props = self.all(py)?;
+        let parts: Vec<String> = props
+            .iter()
+            .map(|(n, v)| format!("{}: {:?}", n, v))
+            .collect();
+        Ok(format!("CustomProperties({{{}}})", parts.join(", ")))
     }
 }

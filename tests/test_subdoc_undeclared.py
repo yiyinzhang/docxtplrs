@@ -1,5 +1,6 @@
-"""Tests for Subdoc attribute delegation (__getattr__/docx facade over the
-subdoc content) and get_undeclared_template_variables(jinja_env=...)."""
+"""Tests for Subdoc attribute delegation (__getattr__/subdocx facade over the
+subdoc content; docx is the master document facade, like docxtpl) and
+get_undeclared_template_variables(jinja_env=...)."""
 
 import io
 import os
@@ -29,10 +30,12 @@ def test_subdoc_delegation_file_based():
 
 
 def test_subdoc_docx_property_file_based():
-    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    # docxtpl semantics: subdoc.docx is the MASTER document's facade,
+    # subdoc.subdocx is the subdoc's own content facade
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("master"))))
     sub = tpl.new_subdoc(io.BytesIO(make_docx(tp("hello"))))
-    doc = sub.docx
-    assert [p.text for p in doc.paragraphs] == ["hello"]
+    assert [p.text for p in sub.docx.paragraphs] == ["master"]
+    assert [p.text for p in sub.subdocx.paragraphs] == ["hello"]
 
 
 def test_subdoc_delegation_builder():
@@ -44,8 +47,10 @@ def test_subdoc_delegation_builder():
     assert len(sub.tables) == 1
     assert len(sub.tables[0].rows) == 2
     assert len(sub.tables[0].columns) == 3
-    # docx property reflects the accumulated content too
-    assert [p.text for p in sub.docx.paragraphs] == ["built para"]
+    # subdocx property reflects the accumulated content too
+    assert [p.text for p in sub.subdocx.paragraphs] == ["built para"]
+    # while docx is the master document facade (docxtpl semantics)
+    assert [p.text for p in sub.docx.paragraphs] == ["x"]
 
 
 def test_subdoc_delegation_unknown_attr_raises():
@@ -69,6 +74,42 @@ def test_subdoc_delegation_does_not_break_render():
     assert b.paragraphs[0].text == "built"
     tpl2.render({"sub": b})
     assert "built" in tpl2.get_xml()
+
+
+# ---------------- Subdoc.__str__ / __html__ (docxtpl Subdoc._get_xml) ----------------
+
+def test_subdoc_str_file_based():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    sub = tpl.new_subdoc(io.BytesIO(make_docx(tp("hello") + tp("world"))))
+    s = str(sub)
+    # inner body xml: body tags stripped, w:sectPr removed (docxtpl)
+    assert "hello" in s and "world" in s
+    assert "<w:body" not in s and "sectPr" not in s
+    assert "<w:p>" in s
+    assert sub.__html__() == s
+
+
+def test_subdoc_str_builder():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    sub = tpl.new_subdoc()
+    assert str(sub) == ""  # no content yet
+    para = sub.add_paragraph("built text")
+    run = para.add_run(" more")
+    run.bold = True
+    s = str(sub)
+    assert "built text" in s and " more" in s
+    assert "<w:b/>" in s
+    assert "<w:body" not in s and "sectPr" not in s
+    assert sub.__html__() == s
+
+
+def test_subdoc_str_does_not_break_render():
+    # str(sub) is informational; the lazy materialization still applies
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("{{p sub }}"))))
+    sub = tpl.new_subdoc(io.BytesIO(make_docx(tp("sub content"))))
+    assert "sub content" in str(sub)
+    tpl.render({"sub": sub})
+    assert "sub content" in tpl.get_xml()
 
 
 # ---------------- get_undeclared_template_variables(jinja_env) ----------------

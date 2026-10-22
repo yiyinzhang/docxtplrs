@@ -759,6 +759,19 @@ def test_save_to_path(tmp_path):
     assert "z" in text_of(read_docx_part(path.read_bytes(), "word/document.xml"))
 
 
+def test_save_extra_args_ignored(tmp_path):
+    # docxtpl save(filename, *args, **kwargs) forwards extras to python-docx
+    # (which ignores them); here they are accepted and ignored too
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("{{ v }}"))))
+    tpl.render({"v": "z"})
+    path = tmp_path / "out.docx"
+    tpl.save(str(path), "ignored", another="ignored")
+    assert "z" in text_of(read_docx_part(path.read_bytes(), "word/document.xml"))
+    buf = io.BytesIO()
+    tpl.save(buf, 1, 2, key="value")
+    assert buf.getvalue()[:2] == b"PK"
+
+
 def test_template_from_path(tmp_path):
     path = tmp_path / "tpl.docx"
     path.write_bytes(make_docx(tp("{{ v }}")))
@@ -780,13 +793,23 @@ def test_get_xml():
     tpl = DocxTemplate(io.BytesIO(make_docx(tp("hello"))))
     xml = tpl.get_xml()
     assert "hello" in xml
+    # docxtpl get_xml returns the w:body element only (with the in-scope
+    # namespace declarations), not the whole document part
+    assert xml.startswith("<w:body")
+    assert xml.endswith("</w:body>")
+    assert "<?xml" not in xml
+    assert "<w:document" not in xml
+    assert 'xmlns:w=' in xml
 
 
 def test_write_xml(tmp_path):
     tpl = DocxTemplate(io.BytesIO(make_docx(tp("hello"))))
     out = tmp_path / "out.xml"
     tpl.write_xml(str(out))
-    assert "hello" in out.read_text()
+    content = out.read_text()
+    assert "hello" in content
+    # write_xml writes get_xml()'s result: the body element only (docxtpl)
+    assert content.startswith("<w:body")
 
 
 def test_build_url_id():

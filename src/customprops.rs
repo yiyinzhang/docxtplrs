@@ -6,11 +6,169 @@
 //! unknown properties (or all fields when there is no custom.xml) are left
 //! untouched.
 
-use crate::package::Package;
+use crate::package::{Package, Rels};
 use crate::template::DOCUMENT_PART;
 use crate::xmldom::{Document, Element, Node};
 
 const CUSTOM_PROPS_PART: &str = "docProps/custom.xml";
+const CUSTOM_PROPS_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const CUSTOM_PROPS_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+const CUSTOM_PROPS_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
+const DEFAULT_CUSTOM_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"></Properties>";
+
+/// A typed custom document property value (docProps/custom.xml).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CustomValue {
+    Str(String),
+    Bool(bool),
+    Int(i32),
+    Float(f64),
+    /// W3CDTF timestamp, e.g. "2024-01-02T03:04:05Z" (vt:filetime)
+    DateTime(String),
+}
+
+impl CustomValue {
+    /// The vt:* tag carrying this value in custom.xml.
+    fn tag(&self) -> &'static str {
+        match self {
+            CustomValue::Str(_) => "vt:lpwstr",
+            CustomValue::Bool(_) => "vt:bool",
+            CustomValue::Int(_) => "vt:i4",
+            CustomValue::Float(_) => "vt:r8",
+            CustomValue::DateTime(_) => "vt:filetime",
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            CustomValue::Str(s) => s.clone(),
+            CustomValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            CustomValue::Int(i) => i.to_string(),
+            CustomValue::Float(f) => f.to_string(),
+            CustomValue::DateTime(s) => s.clone(),
+        }
+    }
+}
+
+/// Create docProps/custom.xml (plus its [Content_Types].xml override and
+/// _rels/.rels relationship) when the package does not have it yet.
+pub fn ensure_custom_part(pkg: &mut Package) {
+    if !pkg.contains(CUSTOM_PROPS_PART) {
+        pkg.set(CUSTOM_PROPS_PART, DEFAULT_CUSTOM_XML.as_bytes().to_vec());
+    }
+    pkg.ensure_content_type_override("docProps/custom.xml", CUSTOM_PROPS_CONTENT_TYPE);
+    let rels_path = "_rels/.rels";
+    let mut rels = pkg
+        .get_string(rels_path)
+        .map(|x| Rels::from_xml(&x))
+        .unwrap_or_default();
+    rels.add(CUSTOM_PROPS_REL_TYPE, "docProps/custom.xml", false);
+    pkg.set(rels_path, rels.to_xml().into_bytes());
+}
+
+/// Parse docProps/custom.xml into typed (name, value) pairs (docxcompose
+/// CustomProperties). Unknown value types fall back to their text content.
+pub fn parse_custom_properties(xml: &str) -> Vec<(String, CustomValue)> {
+    let Ok(dom) = Document::parse(xml) else {
+        return Vec::new();
+    };
+    let mut els: Vec<&Element> = Vec::new();
+    dom.root.iter_descendants("property", &mut els);
+    let mut props = Vec::new();
+    for p in els {
+        let Some(name) = p.get_attr("name") else {
+            continue;
+        };
+        let Some(value_el) = p.children.iter().find_map(|c| match c {
+            Node::Elem(e) => Some(e),
+            Node::Text(_) => None,
+        }) else {
+            continue;
+        };
+        let text = value_el.text_content();
+        let value = match value_el.name.as_str() {
+            "vt:bool" => CustomValue::Bool(text.trim().eq_ignore_ascii_case("true")),
+            "vt:i4" | "vt:int" | "vt:i2" => {
+                CustomValue::Int(text.trim().parse().unwrap_or(0))
+            }
+            "vt:r8" => CustomValue::Float(text.trim().parse().unwrap_or(0.0)),
+            "vt:filetime" => CustomValue::DateTime(text.trim().to_string()),
+            _ => CustomValue::Str(text),
+        };
+        props.push((name.to_string(), value));
+    }
+    props
+}
+
+/// All custom document properties of the package (empty when there is no
+/// docProps/custom.xml part).
+pub fn read_properties(pkg: &Package) -> Vec<(String, CustomValue)> {
+    match pkg.get_string(CUSTOM_PROPS_PART) {
+        Some(xml) => parse_custom_properties(&xml),
+        None => Vec::new(),
+    }
+}
+
+/// Set (insert or overwrite) one custom document property, creating
+/// docProps/custom.xml when missing. pids are assigned incrementally.
+pub fn set_property(pkg: &mut Package, name: &str, value: &CustomValue) -> Result<(), String> {
+    ensure_custom_part(pkg);
+    let xml = pkg
+        .get_string(CUSTOM_PROPS_PART)
+        .ok_or_else(|| "docProps/custom.xml not found".to_string())?;
+    let mut dom = Document::parse(&xml)?;
+    let mut max_pid = 1u32;
+    let mut existing = None;
+    for (i, c) in dom.root.children.iter().enumerate() {
+        if let Node::Elem(e) = c {
+            if e.name != "property" {
+                continue;
+            }
+            if let Some(pid) = e.get_attr("pid").and_then(|p| p.parse::<u32>().ok()) {
+                max_pid = max_pid.max(pid);
+            }
+            if e.get_attr("name") == Some(name) {
+                existing = Some(i);
+            }
+        }
+    }
+    let mut value_el = Element::new(value.tag());
+    value_el.children.push(Node::Text(value.text()));
+    match existing {
+        Some(i) => {
+            if let Node::Elem(e) = &mut dom.root.children[i] {
+                e.children = vec![Node::Elem(value_el)];
+            }
+        }
+        None => {
+            let mut p = Element::new("property");
+            p.set_attr("fmtid", CUSTOM_PROPS_FMTID);
+            p.set_attr("pid", &(max_pid + 1).to_string());
+            p.set_attr("name", name);
+            p.children.push(Node::Elem(value_el));
+            dom.root.children.push(Node::Elem(p));
+        }
+    }
+    pkg.set(CUSTOM_PROPS_PART, dom.serialize().into_bytes());
+    Ok(())
+}
+
+/// Delete one custom document property; false when it did not exist.
+pub fn delete_property(pkg: &mut Package, name: &str) -> Result<bool, String> {
+    let Some(xml) = pkg.get_string(CUSTOM_PROPS_PART) else {
+        return Ok(false);
+    };
+    let mut dom = Document::parse(&xml)?;
+    let before = dom.root.children.len();
+    dom.root.children.retain(|c| !matches!(c, Node::Elem(e) if e.name == "property" && e.get_attr("name") == Some(name)));
+    if dom.root.children.len() == before {
+        return Ok(false);
+    }
+    pkg.set(CUSTOM_PROPS_PART, dom.serialize().into_bytes());
+    Ok(true)
+}
 
 /// Replace DOCPROPERTY fields referencing custom document properties by
 /// their literal values in `word/document.xml` and all
@@ -337,5 +495,89 @@ fn apply_complex_dissolve(
             set_run_text(&mut r, value);
             el.children.insert(begin, Node::Elem(r));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg() -> Package {
+        Package::from_bytes(&crate::package::minimal_docx("<w:p/>")).unwrap()
+    }
+
+    #[test]
+    fn test_read_properties_empty_without_part() {
+        let p = pkg();
+        assert!(read_properties(&p).is_empty());
+    }
+
+    #[test]
+    fn test_parse_typed_values() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="s"><vt:lpwstr>hi</vt:lpwstr></property>
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="b"><vt:bool>true</vt:bool></property>
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="4" name="i"><vt:i4>42</vt:i4></property>
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="5" name="f"><vt:r8>2.5</vt:r8></property>
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="6" name="d"><vt:filetime>2024-01-02T03:04:05Z</vt:filetime></property>
+</Properties>"#;
+        let props = parse_custom_properties(xml);
+        assert_eq!(
+            props,
+            vec![
+                ("s".to_string(), CustomValue::Str("hi".into())),
+                ("b".to_string(), CustomValue::Bool(true)),
+                ("i".to_string(), CustomValue::Int(42)),
+                ("f".to_string(), CustomValue::Float(2.5)),
+                (
+                    "d".to_string(),
+                    CustomValue::DateTime("2024-01-02T03:04:05Z".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_set_creates_part_with_content_type_and_rel() {
+        let mut p = pkg();
+        assert!(!p.contains(CUSTOM_PROPS_PART));
+        set_property(&mut p, "dept", &CustomValue::Str("R&D".into())).unwrap();
+        assert!(p.contains(CUSTOM_PROPS_PART));
+        let ct = p.get_string("[Content_Types].xml").unwrap();
+        assert!(ct.contains("custom-properties+xml"));
+        let rels = p.get_string("_rels/.rels").unwrap();
+        assert!(rels.contains("relationships/custom-properties"));
+        let xml = p.get_string(CUSTOM_PROPS_PART).unwrap();
+        assert!(xml.contains("name=\"dept\""));
+        assert!(xml.contains("<vt:lpwstr>R&amp;D</vt:lpwstr>"));
+        assert!(xml.contains("pid=\"2\""));
+        let props = read_properties(&p);
+        assert_eq!(props, vec![("dept".to_string(), CustomValue::Str("R&D".into()))]);
+    }
+
+    #[test]
+    fn test_set_overwrite_pid_increment_and_delete() {
+        let mut p = pkg();
+        set_property(&mut p, "a", &CustomValue::Int(1)).unwrap();
+        set_property(&mut p, "b", &CustomValue::Bool(false)).unwrap();
+        set_property(&mut p, "a", &CustomValue::Int(2)).unwrap();
+        let props = read_properties(&p);
+        assert_eq!(
+            props,
+            vec![
+                ("a".to_string(), CustomValue::Int(2)),
+                ("b".to_string(), CustomValue::Bool(false)),
+            ]
+        );
+        let xml = p.get_string(CUSTOM_PROPS_PART).unwrap();
+        assert!(xml.contains("pid=\"3\"")); // b got the next pid
+        assert!(!delete_property(&mut p, "nope").unwrap());
+        assert!(delete_property(&mut p, "a").unwrap());
+        assert_eq!(
+            read_properties(&p),
+            vec![("b".to_string(), CustomValue::Bool(false))]
+        );
     }
 }

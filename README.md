@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/docxtplrs.svg)](https://crates.io/crates/docxtplrs)
 [![docs.rs](https://docs.rs/docxtplrs/badge.svg)](https://docs.rs/docxtplrs)
 [![license](https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg)](https://github.com/yiyinzhang/docxtplrs)
-[![tests](https://img.shields.io/badge/tests-543%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
+[![tests](https://img.shields.io/badge/tests-558%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![coverage](https://img.shields.io/badge/coverage-86%25-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![crosscheck](https://img.shields.io/badge/crosscheck-ALL%20MATCH-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 
@@ -22,7 +22,7 @@ docx 的 zip/XML 处理、模板预处理、表格修复、关系管理、文档
 
 > ⚠️ Vibecoding project / AI 结对编写项目：written by an AI (Kimi Code) with the user,
 > without line-by-line human review / 未经人工逐行审查。Verified by the official docxtpl
-> test suite (32 real-world templates) + 543 in-house tests / 已通过官方套件与 543 个自建测试，
+> test suite (32 real-world templates) + 558 in-house tests / 已通过官方套件与 558 个自建测试，
 > but evaluate before production use / 生产使用前请自行评估。
 
 ## Quick start / 快速开始
@@ -83,7 +83,7 @@ tpl.save("out.docx")
   (`{{ var }}`, `{%tr %}`/`{%tc %}`/`{%p %}`, `RichText`, `InlineImage`,
   `Subdoc`, ...) mirror docxtpl; migrating is usually just changing the import.
   Verified against the official docxtpl test suite (32 real-world templates),
-  543 in-house tests, plus automated output cross-checking against docxtpl
+  558 in-house tests, plus automated output cross-checking against docxtpl
   itself (`tests/crosscheck.py`).
 - **One engine, two languages** — the same renderer is available as a native
   Rust crate, so Rust services/CLIs can render docx templates with no Python
@@ -235,7 +235,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.1", default-features = false }  # pure Rust: no PyO3/libpython
+docxtplrs = { version = "0.3.2", default-features = false }  # pure Rust: no PyO3/libpython
 minijinja = "2"
 ```
 
@@ -266,7 +266,7 @@ Useful Rust API surface (all in `docxtplrs::`):
 
 | Module | Highlights |
 |---|---|
-| `template` | `TplCore`: `new/render/save_bytes/get_xml/undeclared_variables/build_url_id`, `Deferred`, replacement maps (`crc_to_new_media`, `pics_to_replace`, …) |
+| `template` | `TplCore`: `new/render/save_bytes/get_xml/undeclared_variables/build_url_id`, `Deferred`, replacement maps (`crc_to_new_media`, `pics_to_replace`, …), template loader for `{% include %}`/`{% import %}`/`{% extends %}` (`set_rust_template_loader`/`register_template`, also available in pure-Rust builds) |
 | `package` | `Package` (docx zip entries, `.rels`, content types), `Rels`, CRC32/SHA1 helpers |
 | `patch` | `patch_xml`, `resolve_listing`, `decode_text_entities` (docxtpl's XML preprocessing) |
 | `composer` | `Composer`: docxcompose-style whole-document concatenation (`new`/`append`/`insert_at`/`save_bytes`) |
@@ -399,7 +399,9 @@ tpl.save("out.docx")                         # or io.BytesIO()
 
 #### Python API summary
 
-- `DocxTemplate(f)`: `render()`, `save()`, `get_docx_bytes()`, `get_xml()`,
+- `DocxTemplate(f)`: `render()`, `save()` (accepts and ignores extra
+  `*args`/`**kwargs` like docxtpl), `get_docx_bytes()`, `get_xml()` (the
+  `w:body` element only, like docxtpl; `write_xml()` writes the same),
   `get_undeclared_template_variables()`, `new_subdoc()`, `build_url_id()`,
   `replace_media()` / `replace_embedded()` / `replace_pic()` / `replace_zipname()`,
   `reset_replacements()`, `allow_missing_pics`, `get_pic_map()`
@@ -409,7 +411,8 @@ tpl.save("out.docx")                         # or io.BytesIO()
   `Environment` (reads `autoescape/filters/globals/tests/trim_blocks/lstrip_blocks/
   keep_trailing_newline/undefined`)
 - Document object model (read-write): `get_docx()`, `paragraphs/tables/sections/
-  styles/settings/comments/core_properties/inline_shapes`,
+  styles/settings/comments/core_properties/inline_shapes` (core properties
+  cover all 15 python-docx attributes, `last_printed`/`version` included),
   `add_paragraph/add_heading/add_picture/add_table/add_page_break/add_section`,
   full `Font` (29 tri-state properties) and `ParagraphFormat` (indents,
   spacing, line rules, keep flags, tab stops) on runs/styles/paragraphs,
@@ -442,21 +445,33 @@ tpl.save("out.docx")                         # or io.BytesIO()
   `map_headers_footers_xml()`, `init_docx()`, `render_init()`,
   `pre_processing()`, `post_processing()` (accepts a path or a file-like
   object)
-- Public attributes: `template_file` (None for bytes/file-like sources),
+- Public attributes: `template_file` (the path string for path/PathLike
+  sources, the original object for bytes/file-like sources — like docxtpl),
   `docx`, `pic_map`, `current_rendering_part` (read-write), settable
   `is_saved` / `is_rendered`, read-only `docx_ids_index`, and the four
   replacement dicts `crc_to_new_media` / `crc_to_new_embedded` /
   `zipname_to_replace` / `pics_to_replace` (live mutable mapping views, like
   docxtpl's dicts; whole-map assignment also works)
+- Custom document properties (docProps/custom.xml, docxcompose
+  `CustomProperties` equivalent): `tpl.custom_properties` (also on the
+  Document facade) is a live mapping with typed round-trips —
+  `cp["dept"] = "R&D"` writes a `vt:lpwstr`, `bool`→`vt:bool`,
+  `int`→`vt:i4`, `float`→`vt:r8`, `datetime`→`vt:filetime`; reading returns
+  the corresponding Python types. Supports `in`/`len()`/iteration/`del`/
+  `get/keys/values/items`; the part (with its content-type override and
+  package relationship) is created on first write when missing.
 - `RichText`/`R`, `RichTextParagraph`/`RP`, `Listing`, `InlineImage`, `Subdoc`
   (`RichText.xml` is assignable; `InlineImage` exposes its constructor
   arguments — `tpl`/`image_descriptor`/`width`/`height`/`anchor`/`title`/
   `descr` — as read-only attributes; file merging + programmatic `add_paragraph/add_picture/add_table`;
   `new_subdoc(path, keep_sections=True)` additionally preserves the subdoc's
   section properties — page setup and header/footer references — as its own
-  section; subdoc **comments are merged** in all cases; unknown attributes
-  and `subdoc.docx` delegate to a read-only document facade over the subdoc's
-  current content, like docxtpl's `Subdoc.__getattr__`)
+  section; subdoc **comments are merged** in all cases; docxtpl semantics:
+  `subdoc.docx` is the **master** document's facade, `subdoc.subdocx` a
+  read-only facade over the subdoc's own current content (the delegation
+  target of unknown attributes, like docxtpl's `Subdoc.__getattr__`), and
+  `str(subdoc)`/`__html__()` return the subdoc's current body xml
+  immediately — body tags stripped, `w:sectPr` removed)
 - `Composer`: docxcompose-style concatenation of whole documents —
   `Composer(master).append(doc).save(out)`, with a page break between
   documents and style/numbering/media merging:
@@ -474,8 +489,11 @@ tpl.save("out.docx")                         # or io.BytesIO()
   (`append_index()` gives the append position), `append(doc, remove_property_fields=False)`
   keeps DOCPROPERTY custom-property fields instead of dissolving them into
   literal values, `Composer(master, preserve_styles=True)` keeps the merged
-  document's styles (conflicts renamed `X_1`, default paragraph formatting
-  retained) instead of mapping same-named styles onto the master's, and
+  document's styles (conflicting styles preserved under docxcompose's
+  `increment_name` renaming — `Heading` → `Heading_1`, `H_1` → `H_2` — with
+  equivalent styles deduplicated across documents and default paragraph
+  formatting retained) instead of mapping same-named styles onto the
+  master's, and
   `composer.restart_numbering = False` lets merged lists continue the
   master's numbering instead of restarting. `composer.doc` returns a
   read-only Document-facade snapshot of the current composition (later
@@ -550,7 +568,7 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
 #### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 543 unit tests
+.venv/bin/python -m pytest tests/ -q          # 558 unit tests
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # needs crosscheck group
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -632,7 +650,7 @@ with `llvm-cov`.
   复现——引用数字前请用你自己的模板复测；引擎内部优化见[性能](#性能)。
 - **无缝替代**：Python API 与模板语法（`{{ var }}`、`{%tr %}`/`{%tc %}`/`{%p %}`、
   `RichText`、`InlineImage`、`Subdoc` 等）与 docxtpl 几乎完全一致，迁移通常只需改一行 import。
-  已通过 docxtpl 官方测试套件（32 个真实模板）、543 个自建测试，并有与 docxtpl 输出自动
+  已通过 docxtpl 官方测试套件（32 个真实模板）、558 个自建测试，并有与 docxtpl 输出自动
   交叉比对的工具（`tests/crosscheck.py`）。
 - **一个引擎，两种语言**：同一渲染器同时提供原生 Rust crate，Rust 服务/CLI 可以完全不
   经过 Python 渲染 docx 模板。
@@ -742,7 +760,7 @@ debug 构建 + CPython 3.13 实测（除特别注明外），release 构建会�
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.1", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
+docxtplrs = { version = "0.3.2", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
 minijinja = "2"
 ```
 
@@ -774,7 +792,7 @@ std::fs::write("out.docx", tpl.save_bytes()?)?;
 
 | 模块 | 要点 |
 |---|---|
-| `template` | `TplCore`：`new/render/save_bytes/get_xml/undeclared_variables/build_url_id`、`Deferred`、替换映射（`crc_to_new_media`、`pics_to_replace` 等） |
+| `template` | `TplCore`：`new/render/save_bytes/get_xml/undeclared_variables/build_url_id`、`Deferred`、替换映射（`crc_to_new_media`、`pics_to_replace` 等）、`{% include %}`/`{% import %}`/`{% extends %}` 的模板 loader（`set_rust_template_loader`/`register_template`，纯 Rust 构建同样可用） |
 | `package` | `Package`（docx zip 条目、`.rels`、内容类型）、`Rels`、CRC32/SHA1 工具 |
 | `patch` | `patch_xml`、`resolve_listing`、`decode_text_entities`（docxtpl 的 XML 预处理） |
 | `composer` | `Composer`：docxcompose 风格的整文档拼接（`new`/`append`/`insert_at`/`save_bytes`） |
@@ -904,7 +922,9 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
 
 #### Python API 概览
 
-- `DocxTemplate(f)`：`render()`、`save()`、`get_docx_bytes()`、`get_xml()`、
+- `DocxTemplate(f)`：`render()`、`save()`（与 docxtpl 一样接受并忽略多余的
+  `*args`/`**kwargs`）、`get_docx_bytes()`、`get_xml()`（仅 `w:body` 元素，
+  与 docxtpl 一致；`write_xml()` 写出的也是它）、
   `get_undeclared_template_variables()`、`new_subdoc()`、`build_url_id()`、
   `replace_media()` / `replace_embedded()` / `replace_pic()` / `replace_zipname()`、
   `reset_replacements()`、`allow_missing_pics`、`get_pic_map()`
@@ -914,7 +934,8 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   `Environment`（读取 `autoescape/filters/globals/tests/trim_blocks/lstrip_blocks/
   keep_trailing_newline/undefined`）
 - 文档对象模型（可读写）：`get_docx()`、`paragraphs/tables/sections/
-  styles/settings/comments/core_properties/inline_shapes`、
+  styles/settings/comments/core_properties/inline_shapes`（核心属性覆盖
+  python-docx 全部 15 个属性，含 `last_printed`/`version`）、
   `add_paragraph/add_heading/add_picture/add_table/add_page_break/add_section`、
   完整 `Font`（29 个三态属性）与 `ParagraphFormat`（缩进/间距/行距规则/
   keep 标志/制表位，段落与样式均可）、表格 `columns/add_column/alignment/autofit`、
@@ -944,19 +965,28 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   `get_part_xml()`、`get_headers_footers_encoding()`、
   `build_headers_footers_xml()`、`map_headers_footers_xml()`、`init_docx()`、
   `render_init()`、`pre_processing()`、`post_processing()`（接受路径或文件对象）
-- 公开属性：`template_file`（bytes/文件对象构造时为 None）、`docx`、
+- 公开属性：`template_file`（路径/PathLike 构造时为路径字符串，bytes/文件对象
+  构造时保留原对象——与 docxtpl 一致）、`docx`、
   `pic_map`、`current_rendering_part`（可读写）、可赋值的 `is_saved`/`is_rendered`、
   只读的 `docx_ids_index`，以及四个替换字典 `crc_to_new_media`/`crc_to_new_embedded`/
   `zipname_to_replace`/`pics_to_replace`（与 docxtpl 一致的可变映射视图，
   原地修改即生效；也支持整体重新赋值）
+- 自定义文档属性（docProps/custom.xml，docxcompose `CustomProperties` 的等价物）：
+  `tpl.custom_properties`（Document 门面上也有同名属性）是实时映射，类型往返
+  保持——`cp["dept"] = "研发"` 写入 `vt:lpwstr`，`bool`→`vt:bool`、
+  `int`→`vt:i4`、`float`→`vt:r8`、`datetime`→`vt:filetime`；读取时返回对应
+  Python 类型。支持 `in`/`len()`/迭代/`del`/`get/keys/values/items`；
+  文档没有 custom.xml 时首次写入会自动创建（含 content-type override 与包关系）。
 - `RichText`/`R`、`RichTextParagraph`/`RP`、`Listing`、`InlineImage`、`Subdoc`
   （`RichText.xml` 可直接赋值；`InlineImage` 的构造参数——`tpl`/
   `image_descriptor`/`width`/`height`/`anchor`/`title`/`descr`——可只读取回；
   文件合并 + 编程式 `add_paragraph/add_picture/add_table`；
   `new_subdoc(path, keep_sections=True)` 还会把子文档的节属性——页面设置与
   页眉页脚引用——保留为独立一节；子文档的**批注**在任何模式下都会被合并；
-  未知属性与 `subdoc.docx` 会委托到基于子文档当前内容构建的只读文档门面，
-  与 docxtpl 的 `Subdoc.__getattr__` 一致）
+  语义与 docxtpl 对齐：`subdoc.docx` 是**主文档**的门面，`subdoc.subdocx`
+  是基于子文档当前内容的只读门面（也是未知属性的委托目标，与 docxtpl 的
+  `Subdoc.__getattr__` 一致），`str(subdoc)`/`__html__()` 立即返回子文档
+  当前的 body 内层 xml（去掉 body 标签与 `w:sectPr`））
 - `Composer`：docxcompose 风格的整文档拼接——`Composer(master).append(doc).save(out)`，
   文档间自动分页，样式/编号/媒体自动合并：
 
@@ -972,8 +1002,10 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   完整 docxcompose API：`insert(index, doc)` 插入到正文指定位置
   （`append_index()` 返回 append 的位置）；`append(doc, remove_property_fields=False)`
   保留引用自定义文档属性的 DOCPROPERTY 字段（默认溶解为字面值）；
-  `Composer(master, preserve_styles=True)` 保留被合并文档的样式（冲突样式改名
-  `X_1`、保留默认段落格式），默认 False 则把同名样式映射到主文档样式；
+  `Composer(master, preserve_styles=True)` 保留被合并文档的样式（冲突样式按
+  docxcompose 的 `increment_name` 语义改名——`Heading`→`Heading_1`、
+  `H_1`→`H_2`——等价样式跨文档去重，并保留默认段落格式），
+  默认 False 则把同名样式映射到主文档样式；
   `composer.restart_numbering = False` 让被合并文档的列表延续主文档编号而
   不重开。`composer.doc` 返回当前拼接结果的只读 Document 门面快照（之后的
   append/insert 不会反映到该快照）。
@@ -1045,7 +1077,7 @@ tpl.render(context, jinja_env=env)
 #### 测试
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 543 个单元测试
+.venv/bin/python -m pytest tests/ -q          # 558 个单元测试
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # 需要 crosscheck 依赖组
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -1103,7 +1135,7 @@ tpl.render(context, jinja_env=env)
 ```
 src/            Rust sources (17 modules, see AGENTS.md)   Rust 源码
 python/         Python package shell (__init__ + __main__ CLI)
-tests/          543 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
+tests/          558 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
 examples/       render.rs (Rust API), patch_dbg.rs (large-doc debugging), bench.rs (stage timings)
 AGENTS.md       Notes for AI coding assistants              给 AI 助手的项目说明
 ```

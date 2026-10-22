@@ -2,8 +2,10 @@
 //! into a master document's body.
 //!
 //! Reuses the subdoc merge pipeline ([`crate::subdoc::subdoc_xml_opts`]):
-//! style conflicts are renamed (`X_1`) — or, with `preserve_styles = false`,
-//! mapped to the master's same-named styles — numbering ids are offset and
+//! with `preserve_styles = true`, style conflicts are copied with
+//! `increment_name`-suffixed ids/names and equivalent styles are reused
+//! (docxcompose parity) — or, with `preserve_styles = false`, mapped to the
+//! master's same-named styles — numbering ids are offset and
 //! the first list is restarted (skippable via `restart_numbering`), media is
 //! sha1-deduped, relationship ids are remapped, footnotes and comments are
 //! merged and bookmark ids are shifted. A page-break paragraph is inserted
@@ -29,8 +31,9 @@ pub struct Composer {
     pub restart_numbering: bool,
     /// docxcompose preserve_styles: false (default) maps the merged
     /// document's styles to the master's same-named styles; true keeps them
-    /// (conflicts renamed `X_1`) and retains the default paragraph style's
-    /// formatting on unstyled runs/paragraphs
+    /// (conflicts copied with `increment_name`-suffixed ids/names, equivalent
+    /// styles reused) and retains the default paragraph style's formatting on
+    /// unstyled runs/paragraphs
     pub preserve_styles: bool,
 }
 
@@ -108,6 +111,7 @@ impl Composer {
             dissolve_property_fields: false,
             map_styles_by_name: !self.preserve_styles,
             retain_default_formatting: self.preserve_styles,
+            preserve_styles: self.preserve_styles,
         };
         let (fragment, kept_sections) =
             crate::subdoc::subdoc_xml_info_opts(&mut self.core, doc_bytes, opts)?;
@@ -467,16 +471,33 @@ mod tests {
         assert!(!styles.contains("w:styleId=\"B\""), "sub style not copied");
         assert!(styles.contains("w:styleId=\"C\""), "unknown style copied");
 
-        // preserve_styles=True keeps the subdoc's style (no id conflict: B
-        // is copied as-is) instead of mapping to the master's A
+        // preserve_styles=True: the subdoc's conflicting style is copied with
+        // an increment_name-suffixed id and name (docxcompose parity: the
+        // conflict is found through the style name, so the copy is based on
+        // the master's id A) instead of mapping to the master's A
         let mut c = Composer::new(master).unwrap();
         c.preserve_styles = true;
         c.append(&sub).unwrap();
         let out = c.save_bytes().unwrap();
         let xml = body_xml(&out);
-        assert!(xml.contains("<w:pStyle w:val=\"B\"/>"), "reference kept: {}", xml);
+        assert!(
+            xml.contains("<w:pStyle w:val=\"A_1\"/>"),
+            "reference retargeted to the preserved copy: {}",
+            xml
+        );
         let styles = part_xml(&out, "word/styles.xml");
-        assert!(styles.contains("w:styleId=\"B\""), "sub style preserved");
+        assert!(
+            styles.contains("w:styleId=\"A_1\""),
+            "conflicting style copied: {}",
+            styles
+        );
+        assert!(
+            styles.contains("<w:name w:val=\"Foo_1\"/>"),
+            "style name incremented too: {}",
+            styles
+        );
+        assert!(!styles.contains("w:styleId=\"B\""), "original id not kept");
+        assert!(styles.contains("w:styleId=\"C\""), "unknown style copied as-is");
     }
 
     /// preserve_styles=True retains the subdoc's default paragraph style
@@ -503,6 +524,158 @@ mod tests {
         assert!(
             xml.contains("<w:p><w:pPr><w:spacing w:after=\"200\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>plain</w:t></w:r></w:p>"),
             "default formatting retained: {}",
+            xml
+        );
+    }
+
+    /// preserve_styles=True: a conflicting style is copied once as X_1; a
+    /// second append of an equivalent document reuses the preserved copy
+    /// instead of adding another one (docxcompose _preserved_styles kept
+    /// across appends).
+    #[test]
+    fn test_preserve_styles_true_dedup_across_appends() {
+        let master_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Foo\"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"
+        );
+        let sub_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Foo\"/><w:rPr><w:i/></w:rPr></w:style></w:styles>"
+        );
+        let master = make_docx_with(&para("m"), &[("word/styles.xml", master_styles)]);
+        let sub = make_docx_with(
+            "<w:p><w:pPr><w:pStyle w:val=\"X\"/></w:pPr><w:r><w:t>styled</w:t></w:r></w:p>",
+            &[("word/styles.xml", sub_styles)],
+        );
+
+        let mut c = Composer::new(master).unwrap();
+        c.preserve_styles = true;
+        c.append(&sub).unwrap();
+        c.append(&sub).unwrap();
+        let out = c.save_bytes().unwrap();
+
+        let styles = part_xml(&out, "word/styles.xml");
+        assert_eq!(
+            styles.matches("w:styleId=\"X_1\"").count(),
+            1,
+            "conflicting style copied exactly once: {}",
+            styles
+        );
+        assert!(
+            !styles.contains("w:styleId=\"X_2\""),
+            "no second copy: {}",
+            styles
+        );
+        let xml = body_xml(&out);
+        assert_eq!(
+            xml.matches("<w:pStyle w:val=\"X_1\"/>").count(),
+            2,
+            "both appends reference the preserved copy: {}",
+            xml
+        );
+    }
+
+    /// preserve_styles=True: increment_name increments a trailing _N id
+    /// (H_1 -> H_2) and the style's w:name in parallel with it.
+    #[test]
+    fn test_preserve_styles_true_increment_name() {
+        let master_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"H_1\"><w:name w:val=\"H\"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"
+        );
+        let sub_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"H_1\"><w:name w:val=\"H\"/><w:rPr><w:i/></w:rPr></w:style></w:styles>"
+        );
+        let master = make_docx_with(&para("m"), &[("word/styles.xml", master_styles)]);
+        let sub = make_docx_with(
+            "<w:p><w:pPr><w:pStyle w:val=\"H_1\"/></w:pPr><w:r><w:t>styled</w:t></w:r></w:p>",
+            &[("word/styles.xml", sub_styles)],
+        );
+
+        let mut c = Composer::new(master).unwrap();
+        c.preserve_styles = true;
+        c.append(&sub).unwrap();
+        let out = c.save_bytes().unwrap();
+
+        let xml = body_xml(&out);
+        assert!(
+            xml.contains("<w:pStyle w:val=\"H_2\"/>"),
+            "trailing number incremented: {}",
+            xml
+        );
+        let styles = part_xml(&out, "word/styles.xml");
+        assert!(styles.contains("w:styleId=\"H_2\""), "copy id: {}", styles);
+        assert!(
+            styles.contains("<w:name w:val=\"H_1\"/>"),
+            "name incremented in parallel: {}",
+            styles
+        );
+    }
+
+    /// preserve_styles=True: a style equivalent to the master's (ignoring
+    /// w:name and w:rsid) is reused, not copied.
+    #[test]
+    fn test_preserve_styles_true_equivalent_style_reused() {
+        let master_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Foo\"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"
+        );
+        // same properties but a different name and an extra rsid
+        let sub_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"X\"><w:name w:val=\"Bar\"/><w:rsid w:val=\"00ABC123\"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"
+        );
+        let master = make_docx_with(&para("m"), &[("word/styles.xml", master_styles)]);
+        let sub = make_docx_with(
+            "<w:p><w:pPr><w:pStyle w:val=\"X\"/></w:pPr><w:r><w:t>styled</w:t></w:r></w:p>",
+            &[("word/styles.xml", sub_styles)],
+        );
+
+        let mut c = Composer::new(master).unwrap();
+        c.preserve_styles = true;
+        c.append(&sub).unwrap();
+        let out = c.save_bytes().unwrap();
+
+        let styles = part_xml(&out, "word/styles.xml");
+        assert_eq!(
+            styles.matches("w:styleId=\"X\"").count(),
+            1,
+            "no copy of the equivalent style: {}",
+            styles
+        );
+        let xml = body_xml(&out);
+        assert!(
+            xml.contains("<w:pStyle w:val=\"X\"/>"),
+            "reference kept on the master style: {}",
+            xml
+        );
+    }
+
+    /// preserve_styles=True: run properties nested inside the default style's
+    /// w:pPr (paragraph-mark rPr) are also retained on unstyled runs
+    /// (docxcompose collects `.//w:rPr/*`, not just the direct w:rPr).
+    #[test]
+    fn test_preserve_styles_true_retains_nested_rpr() {
+        let master_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style></w:styles>"
+        );
+        let sub_styles = format!(
+            "<w:styles {W}><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:pPr><w:spacing w:after=\"200\"/><w:rPr><w:color w:val=\"FF0000\"/></w:rPr></w:pPr></w:style></w:styles>"
+        );
+        let master = make_docx_with(&para("m"), &[("word/styles.xml", master_styles)]);
+        let sub = make_docx_with(
+            "<w:p><w:r><w:t>plain</w:t></w:r></w:p>",
+            &[("word/styles.xml", sub_styles)],
+        );
+
+        let mut c = Composer::new(master).unwrap();
+        c.preserve_styles = true;
+        c.append(&sub).unwrap();
+        let out = c.save_bytes().unwrap();
+        let xml = body_xml(&out);
+        assert!(
+            xml.contains("<w:rPr><w:color w:val=\"FF0000\"/></w:rPr><w:t>plain</w:t>"),
+            "nested rPr property retained on the run: {}",
+            xml
+        );
+        assert!(
+            xml.contains("<w:pPr><w:spacing w:after=\"200\"/>"),
+            "paragraph property retained: {}",
             xml
         );
     }

@@ -4115,8 +4115,10 @@ pub const CORE_PROPS: &[(&str, &str)] = &[
     ("revision", "cp:revision"),
     ("subject", "dc:subject"),
     ("title", "dc:title"),
+    ("version", "cp:version"),
     ("created", "dcterms:created"),
     ("modified", "dcterms:modified"),
+    ("last_printed", "cp:lastPrinted"),
 ];
 
 pub fn get_core_property(core: &mut TplCore, tag: &str) -> String {
@@ -4586,6 +4588,37 @@ mod tests {
         let pkg = crate::package::Package::from_bytes(&bytes).unwrap();
         let xml = pkg.get_string(DOCUMENT_PART).unwrap();
         assert!(xml.contains(">x<") && xml.contains(">added<"));
+    }
+
+    #[test]
+    fn test_core_properties_last_printed_and_version() {
+        let mut core = core_of(&tp("x"));
+        // unset (python-docx None) -> empty string
+        assert_eq!(get_core_property(&mut core, "cp:lastPrinted"), "");
+        assert_eq!(get_core_property(&mut core, "cp:version"), "");
+        // set and read back
+        set_core_property(&mut core, "cp:lastPrinted", "2024-03-04T05:06:07Z").unwrap();
+        assert_eq!(
+            get_core_property(&mut core, "cp:lastPrinted"),
+            "2024-03-04T05:06:07Z"
+        );
+        set_core_property(&mut core, "cp:version", "1.2").unwrap();
+        assert_eq!(get_core_property(&mut core, "cp:version"), "1.2");
+        // update existing element in place
+        set_core_property(&mut core, "cp:version", "2.0").unwrap();
+        assert_eq!(get_core_property(&mut core, "cp:version"), "2.0");
+        // survives a save/reload roundtrip
+        let bytes = core.save_bytes().unwrap();
+        let mut core = TplCore::new(bytes);
+        core.init_docx(false).unwrap();
+        assert_eq!(
+            get_core_property(&mut core, "cp:lastPrinted"),
+            "2024-03-04T05:06:07Z"
+        );
+        assert_eq!(get_core_property(&mut core, "cp:version"), "2.0");
+        // attribute names resolve through CORE_PROPS
+        assert!(CORE_PROPS.iter().any(|(a, t)| *a == "last_printed" && *t == "cp:lastPrinted"));
+        assert!(CORE_PROPS.iter().any(|(a, t)| *a == "version" && *t == "cp:version"));
     }
 }
 
