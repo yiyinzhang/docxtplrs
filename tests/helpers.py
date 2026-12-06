@@ -102,6 +102,7 @@ def make_docx(
     extra_files: dict = None,
     styles: str = None,  # contents of <w:styles> element
     numbering: str = None,  # full numbering.xml
+    extra_doc_rels: list = None,  # [(id, type, target)] or (id, type, target, target_mode)
 ):
     """Build a minimal docx (as bytes) with a body and optional parts."""
     buf = io.BytesIO()
@@ -193,13 +194,16 @@ def make_docx(
     if core is not None:
         z.writestr("docProps/core.xml", core)
 
+    for entry in (extra_doc_rels or []):
+        doc_rels.append(entry)
+
     if doc_rels:
-        rels_xml = RELS_TMPL.format(
-            "".join(
-                f'<Relationship Id="{i}" Type="{t}" Target="{tg}"/>'
-                for i, t, tg in doc_rels
-            )
-        )
+        parts = []
+        for entry in doc_rels:
+            i, t, tg = entry[:3]
+            mode = f' TargetMode="{entry[3]}"' if len(entry) > 3 else ""
+            parts.append(f'<Relationship Id="{i}" Type="{t}" Target="{tg}"{mode}/>')
+        rels_xml = RELS_TMPL.format("".join(parts))
         z.writestr("word/_rels/document.xml.rels", rels_xml)
 
     for name, blob in (extra_files or {}).items():

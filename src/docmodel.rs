@@ -86,6 +86,7 @@ impl PyParagraph {
                 tpl: self.tpl.clone_ref(py),
                 para: self.index,
                 index: i,
+                hl: None,
             })
             .collect()
     }
@@ -98,6 +99,7 @@ impl PyParagraph {
             tpl: self.tpl.clone_ref(py),
             para: r.para,
             index: r.index,
+            hl: None,
         })
     }
 
@@ -195,6 +197,7 @@ impl PyParagraph {
                             tpl: self.tpl.clone_ref(py),
                             para: self.index,
                             index: ri,
+                            hl: None,
                         },
                     ) {
                         out.push(v.into_any());
@@ -243,6 +246,8 @@ pub struct PyRun {
     pub tpl: Py<PyDocxTemplate>,
     pub para: usize,
     pub index: usize,
+    /// set when the run lives inside a w:hyperlink (Hyperlink.runs)
+    pub hl: Option<usize>,
 }
 
 impl PyRun {
@@ -250,6 +255,7 @@ impl PyRun {
         doc::Run {
             para: self.para,
             index: self.index,
+            hl: self.hl,
         }
     }
 }
@@ -394,6 +400,7 @@ impl PyRun {
             target: crate::docmodel_fmt::FontTarget::Run {
                 para: self.para,
                 index: self.index,
+                hl: self.hl,
             },
         }
     }
@@ -448,9 +455,10 @@ impl PyRun {
                     if let Ok(v) = Py::new(
                         py,
                         crate::pyxml::PyXmlElement {
-                            tpl: self.tpl.clone_ref(py),
+                            tpl: Some(self.tpl.clone_ref(py)),
                             part: DOCUMENT_PART.to_string(),
                             path,
+                            owned: None,
                         },
                     ) {
                         out.push(v.into_any());
@@ -482,12 +490,18 @@ impl PyRun {
     /// comment `comment_id` (python-docx run.mark_comment_range).
     fn mark_comment_range(&self, py: Python<'_>, last_run: Bound<'_, PyRun>, comment_id: i64) -> PyResult<()> {
         let (lpara, lindex) = (last_run.borrow().para, last_run.borrow().index);
+        if self.hl.is_some() || last_run.borrow().hl.is_some() {
+            return Err(PyRuntimeError::new_err(
+                "mark_comment_range is not supported for runs inside hyperlinks",
+            ));
+        }
         with_core(&self.tpl, py, |core| {
             self.handle().mark_comment_range(
                 core,
                 doc::Run {
                     para: lpara,
                     index: lindex,
+                    hl: None,
                 },
                 comment_id,
             )
@@ -1236,6 +1250,22 @@ impl PySectionHdrFtr {
             kind: self.kind.clone(),
         }
     }
+
+    /// The part scope of this header/footer; with `create`, an empty part is
+    /// created first when the header/footer is still linked to previous.
+    fn scope(&self, py: Python<'_>, create: bool) -> PyResult<Option<crate::partblocks::Scope>> {
+        with_core(&self.tpl, py, |core| {
+            if create && doc::find_hdrftr_part(core, self.section, &self.kind).is_none() {
+                doc::create_hdrftr_part(core, self.section, &self.kind).map_err(py_err)?;
+            }
+            Ok(doc::find_hdrftr_part(core, self.section, &self.kind).map(|(_, part)| {
+                crate::partblocks::Scope {
+                    part,
+                    comment_id: None,
+                }
+            }))
+        })
+    }
 }
 
 #[pymethods]
@@ -1251,15 +1281,103 @@ impl PySectionHdrFtr {
             .map_err(py_err)
     }
 
+    /// Paragraphs of this header/footer (python-docx paragraphs).
     #[getter]
-    fn paragraphs(&self, py: Python<'_>) -> Vec<String> {
-        with_core(&self.tpl, py, |core| self.handle().paragraphs(core))
+    fn paragraphs(&self, py: Python<'_>) -> PyResult<Vec<crate::partblocks::py::PyPartParagraph>> {
+        let Some(scope) = self.scope(py, false)? else {
+            return Ok(Vec::new());
+        };
+        Ok(with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_paragraphs(core, &scope)
+        })
+        .into_iter()
+        .map(|p| crate::partblocks::py::PyPartParagraph {
+            tpl: self.tpl.clone_ref(py),
+            scope: p.scope,
+            path: p.path,
+        })
+        .collect())
     }
 
-    #[pyo3(signature = (text=""))]
-    fn add_paragraph(&self, py: Python<'_>, text: &str) -> PyResult<()> {
-        with_core(&self.tpl, py, |core| self.handle().add_paragraph(core, text))
-            .map_err(py_err)
+    /// Tables of this header/footer (python-docx tables).
+    #[getter]
+    fn tables(&self, py: Python<'_>) -> PyResult<Vec<crate::partblocks::py::PyPartTable>> {
+        let Some(scope) = self.scope(py, false)? else {
+            return Ok(Vec::new());
+        };
+        Ok(with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_tables(core, &scope)
+        })
+        .into_iter()
+        .map(|t| crate::partblocks::py::PyPartTable {
+            tpl: self.tpl.clone_ref(py),
+            scope: t.scope,
+            path: t.path,
+        })
+        .collect())
+    }
+
+    /// Append a paragraph (python-docx add_paragraph); returns the new
+    /// paragraph. `style` may be a style name or id.
+    #[pyo3(signature = (text="", style=None))]
+    fn add_paragraph(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        style: Option<&str>,
+    ) -> PyResult<crate::partblocks::py::PyPartParagraph> {
+        let scope = self
+            .scope(py, true)?
+            .ok_or_else(|| py_err("cannot create header/footer part".to_string()))?;
+        let p = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_add_paragraph(core, &scope, text, style)
+        })
+        .map_err(py_err)?;
+        Ok(crate::partblocks::py::PyPartParagraph {
+            tpl: self.tpl.clone_ref(py),
+            scope: p.scope,
+            path: p.path,
+        })
+    }
+
+    /// Append a rows x cols table of the given total width (Length or int
+    /// EMU), like python-docx header/footer add_table.
+    fn add_table(
+        &self,
+        py: Python<'_>,
+        rows: usize,
+        cols: usize,
+        width: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::partblocks::py::PyPartTable> {
+        let emu = crate::pyclasses::extract_length_pub(width)?
+            .ok_or_else(|| PyValueError::new_err("width must be a Length or int EMU"))?;
+        let scope = self
+            .scope(py, true)?
+            .ok_or_else(|| py_err("cannot create header/footer part".to_string()))?;
+        let t = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_add_table(core, &scope, rows, cols, emu)
+        })
+        .map_err(py_err)?;
+        Ok(crate::partblocks::py::PyPartTable {
+            tpl: self.tpl.clone_ref(py),
+            scope: t.scope,
+            path: t.path,
+        })
+    }
+
+    /// Paragraphs and tables in document order (python-docx
+    /// iter_inner_content).
+    fn iter_inner_content(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let Some(scope) = self.scope(py, false)? else {
+            return Ok(Vec::new());
+        };
+        let blocks = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_blocks(core, &scope)
+        });
+        blocks
+            .into_iter()
+            .map(|b| crate::partblocks::py::block_to_py(py, &self.tpl, b))
+            .collect()
     }
 }
 
@@ -1607,6 +1725,16 @@ impl PyStyleFont {
     }
 }
 
+fn style_type_xml(style_type: u32) -> PyResult<&'static str> {
+    match style_type {
+        1 => Ok("paragraph"),
+        2 => Ok("character"),
+        3 => Ok("table"),
+        4 => Ok("numbering"),
+        _ => Err(PyValueError::new_err("invalid style type")),
+    }
+}
+
 /// The styles collection.
 #[pyclass(name = "Styles", unsendable)]
 pub struct PyStyles {
@@ -1621,9 +1749,10 @@ impl PyStyles {
     fn element(&self, py: Python<'_>) -> PyResult<crate::pyxml::PyXmlElement> {
         with_core(&self.tpl, py, |core| doc::ensure_styles_part(core)).map_err(py_err)?;
         Ok(crate::pyxml::PyXmlElement {
-            tpl: self.tpl.clone_ref(py),
+            tpl: Some(self.tpl.clone_ref(py)),
             part: "word/styles.xml".to_string(),
             path: Vec::new(),
+            owned: None,
         })
     }
 
@@ -1664,23 +1793,475 @@ impl PyStyles {
         })
     }
 
+    /// Latent styles of the document (python-docx styles.latent_styles).
+    #[getter]
+    fn latent_styles(&self, py: Python<'_>) -> PyResult<PyLatentStyles> {
+        let ls = PyLatentStyles {
+            tpl: self.tpl.clone_ref(py),
+        };
+        ls.ensure(py)?;
+        Ok(ls)
+    }
+
     /// Create a new style (python-docx styles.add_style).
     /// type: 1=paragraph, 2=character, 3=table, 4=list
     #[pyo3(signature = (name, style_type=1, builtin=false))]
     fn add_style(&self, py: Python<'_>, name: &str, style_type: u32, builtin: bool) -> PyResult<PyStyle> {
-        let type_str = match style_type {
-            1 => "paragraph",
-            2 => "character",
-            3 => "table",
-            4 => "numbering",
-            _ => return Err(PyValueError::new_err("invalid style type")),
-        };
+        let type_str = style_type_xml(style_type)?;
         let style_id = with_core(&self.tpl, py, |core| doc::add_style(core, name, type_str, builtin))
             .map_err(py_err)?;
         Ok(PyStyle {
             tpl: self.tpl.clone_ref(py),
             style_id,
         })
+    }
+
+    /// Default style for a type (python-docx styles.default); None when the
+    /// document defines no default for that type.
+    fn default(&self, py: Python<'_>, style_type: u32) -> PyResult<Option<PyStyle>> {
+        let type_str = style_type_xml(style_type)?;
+        let sid = with_core(&self.tpl, py, |core| doc::default_style_id(core, type_str));
+        Ok(sid.map(|style_id| PyStyle {
+            tpl: self.tpl.clone_ref(py),
+            style_id,
+        }))
+    }
+
+    /// Style of `style_type` with `style_id`, falling back to the default
+    /// style when not found or of another type (python-docx get_by_id).
+    fn get_by_id(
+        &self,
+        py: Python<'_>,
+        style_id: Option<String>,
+        style_type: u32,
+    ) -> PyResult<Option<PyStyle>> {
+        let type_str = style_type_xml(style_type)?;
+        let sid = with_core(&self.tpl, py, |core| {
+            let found = style_id.as_deref().and_then(|id| {
+                doc::style_read(core, id, |el| {
+                    if el.get_attr("w:type") == Some(type_str) {
+                        Some(id.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+            });
+            found.or_else(|| doc::default_style_id(core, type_str))
+        });
+        Ok(sid.map(|style_id| PyStyle {
+            tpl: self.tpl.clone_ref(py),
+            style_id,
+        }))
+    }
+
+    /// Style id for a style object or style name (python-docx
+    /// get_style_id): None for None input or the default style of the type;
+    /// ValueError for unknown names or type mismatches.
+    fn get_style_id(
+        &self,
+        py: Python<'_>,
+        style_or_name: &Bound<'_, PyAny>,
+        style_type: u32,
+    ) -> PyResult<Option<String>> {
+        let type_str = style_type_xml(style_type)?;
+        if style_or_name.is_none() {
+            return Ok(None);
+        }
+        let sid = if let Ok(s) = style_or_name.extract::<PyRef<'_, PyStyle>>() {
+            s.style_id.clone()
+        } else {
+            let name: String = style_or_name.extract()?;
+            let sid = with_core(&self.tpl, py, |core| {
+                core.init_docx(false).map_err(PyRuntimeError::new_err)?;
+                Ok::<String, PyErr>(crate::subdocbuilder::resolve_style_id(core, &name))
+            })?;
+            let exists = with_core(&self.tpl, py, |core| doc::style_read(core, &sid, |_| ())).is_some();
+            if !exists {
+                return Err(PyValueError::new_err(format!("no style with name '{}'", name)));
+            }
+            sid
+        };
+        let info = with_core(&self.tpl, py, |core| doc::style_type_and_default(core, &sid));
+        let Some((ty, is_default)) = info else {
+            return Err(PyValueError::new_err(format!("no style with id '{}'", sid)));
+        };
+        if ty != type_str {
+            return Err(PyValueError::new_err(format!(
+                "style '{}' is of type '{}', expected '{}'",
+                sid, ty, type_str
+            )));
+        }
+        if is_default {
+            return Ok(None);
+        }
+        Ok(Some(sid))
+    }
+}
+
+// ---------------- latent styles ----------------
+
+fn latent_ui2internal(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let rest = &lower["heading ".len().min(lower.len())..];
+    if lower.starts_with("heading ") && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        lower
+    } else {
+        name.to_string()
+    }
+}
+
+fn latent_internal2ui(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("heading ") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("Heading {}", rest);
+        }
+    }
+    name.to_string()
+}
+
+fn onoff_attr(el: &crate::xmldom::Element, attr: &str) -> Option<bool> {
+    el.get_attr(attr).map(|v| matches!(v, "1" | "true" | "on"))
+}
+
+fn set_onoff_attr(el: &mut crate::xmldom::Element, attr: &str, v: Option<bool>) {
+    match v {
+        None => el.attrs.retain(|(n, _)| n.as_str() != attr),
+        Some(b) => el.set_attr(attr, if b { "1" } else { "0" }),
+    }
+}
+
+fn int_attr(el: &crate::xmldom::Element, attr: &str) -> Option<i64> {
+    el.get_attr(attr).and_then(|v| v.parse().ok())
+}
+
+fn set_int_attr(el: &mut crate::xmldom::Element, attr: &str, v: Option<i64>) {
+    match v {
+        None => el.attrs.retain(|(n, _)| n.as_str() != attr),
+        Some(i) => el.set_attr(attr, &i.to_string()),
+    }
+}
+
+fn find_lsd_exception<'a>(
+    root: &'a crate::xmldom::Element,
+    name: &str,
+) -> Option<&'a crate::xmldom::Element> {
+    root.children.iter().find_map(|c| match c {
+        crate::xmldom::Node::Elem(e) if e.name == "w:lsdException" && e.get_attr("w:name") == Some(name) => {
+            Some(e)
+        }
+        _ => None,
+    })
+}
+
+/// The latent-styles collection of the document (python-docx latent_styles).
+#[pyclass(name = "LatentStyles", unsendable)]
+pub struct PyLatentStyles {
+    pub tpl: Py<PyDocxTemplate>,
+}
+
+impl PyLatentStyles {
+    fn ensure(&self, py: Python<'_>) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| doc::with_latent_styles(core, |_| ())).map_err(py_err)
+    }
+
+    fn list(&self, py: Python<'_>) -> Vec<PyLatentStyle> {
+        with_core(&self.tpl, py, |core| {
+            core.part_dom("word/styles.xml")
+                .ok()
+                .and_then(|dom| {
+                    let ls = dom.root.find("w:latentStyles")?;
+                    Some(
+                        ls.children
+                            .iter()
+                            .filter_map(|c| match c {
+                                crate::xmldom::Node::Elem(e) if e.name == "w:lsdException" => {
+                                    e.get_attr("w:name").map(|s| s.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or_default()
+        })
+        .into_iter()
+        .map(|name| PyLatentStyle {
+            tpl: self.tpl.clone_ref(py),
+            name,
+        })
+        .collect()
+    }
+
+    fn get_default(&self, py: Python<'_>, attr: &str) -> Option<i64> {
+        with_core(&self.tpl, py, |core| {
+            core.part_dom("word/styles.xml")
+                .ok()
+                .and_then(|dom| {
+                    dom.root
+                        .find("w:latentStyles")
+                        .and_then(|ls| int_attr(ls, attr))
+                })
+        })
+    }
+
+    fn get_default_flag(&self, py: Python<'_>, attr: &str) -> bool {
+        with_core(&self.tpl, py, |core| {
+            core.part_dom("word/styles.xml")
+                .ok()
+                .and_then(|dom| {
+                    dom.root
+                        .find("w:latentStyles")
+                        .and_then(|ls| onoff_attr(ls, attr))
+                })
+                .unwrap_or(false)
+        })
+    }
+}
+
+#[pymethods]
+impl PyLatentStyles {
+    #[getter]
+    fn default_priority(&self, py: Python<'_>) -> Option<i64> {
+        self.get_default(py, "w:defUIPriority")
+    }
+
+    #[setter]
+    fn set_default_priority(&self, py: Python<'_>, v: Option<i64>) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_int_attr(ls, "w:defUIPriority", v))
+        })
+        .map_err(py_err)
+    }
+
+    #[getter]
+    fn load_count(&self, py: Python<'_>) -> Option<i64> {
+        self.get_default(py, "w:count")
+    }
+
+    #[setter]
+    fn set_load_count(&self, py: Python<'_>, v: Option<i64>) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_int_attr(ls, "w:count", v))
+        })
+        .map_err(py_err)
+    }
+
+    #[getter]
+    fn default_to_hidden(&self, py: Python<'_>) -> bool {
+        self.get_default_flag(py, "w:defSemiHidden")
+    }
+
+    #[setter]
+    fn set_default_to_hidden(&self, py: Python<'_>, v: bool) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_onoff_attr(ls, "w:defSemiHidden", Some(v)))
+        })
+        .map_err(py_err)
+    }
+
+    #[getter]
+    fn default_to_locked(&self, py: Python<'_>) -> bool {
+        self.get_default_flag(py, "w:defLockedState")
+    }
+
+    #[setter]
+    fn set_default_to_locked(&self, py: Python<'_>, v: bool) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_onoff_attr(ls, "w:defLockedState", Some(v)))
+        })
+        .map_err(py_err)
+    }
+
+    #[getter]
+    fn default_to_quick_style(&self, py: Python<'_>) -> bool {
+        self.get_default_flag(py, "w:defQFormat")
+    }
+
+    #[setter]
+    fn set_default_to_quick_style(&self, py: Python<'_>, v: bool) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_onoff_attr(ls, "w:defQFormat", Some(v)))
+        })
+        .map_err(py_err)
+    }
+
+    #[getter]
+    fn default_to_unhide_when_used(&self, py: Python<'_>) -> bool {
+        self.get_default_flag(py, "w:defUnhideWhenUsed")
+    }
+
+    #[setter]
+    fn set_default_to_unhide_when_used(&self, py: Python<'_>, v: bool) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| set_onoff_attr(ls, "w:defUnhideWhenUsed", Some(v)))
+        })
+        .map_err(py_err)
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: String) -> PyResult<PyLatentStyle> {
+        self.ensure(py)?;
+        let internal = latent_ui2internal(&key);
+        let found = with_core(&self.tpl, py, |core| {
+            core.part_dom("word/styles.xml")
+                .ok()
+                .map(|dom| {
+                    dom.root
+                        .find("w:latentStyles")
+                        .and_then(|ls| find_lsd_exception(ls, &internal))
+                        .is_some()
+                })
+                .unwrap_or(false)
+        });
+        if !found {
+            return Err(pyo3::exceptions::PyKeyError::new_err(format!(
+                "no latent style with name '{}'",
+                key
+            )));
+        }
+        Ok(PyLatentStyle {
+            tpl: self.tpl.clone_ref(py),
+            name: internal,
+        })
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let items = self.list(py);
+        let list = pyo3::types::PyList::new(py, items)?;
+        Ok(list.call_method0("__iter__")?.unbind())
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        self.list(py).len()
+    }
+
+    /// Add an lsdException for a built-in style name (python-docx
+    /// add_latent_style).
+    fn add_latent_style(&self, py: Python<'_>, name: &str) -> PyResult<PyLatentStyle> {
+        let internal = latent_ui2internal(name);
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| {
+                if find_lsd_exception(ls, &internal).is_none() {
+                    let mut e = crate::xmldom::Element::new("w:lsdException");
+                    e.set_attr("w:name", &internal);
+                    ls.children.push(crate::xmldom::Node::Elem(e));
+                }
+            })
+        })
+        .map_err(py_err)?;
+        Ok(PyLatentStyle {
+            tpl: self.tpl.clone_ref(py),
+            name: internal,
+        })
+    }
+}
+
+/// One w:lsdException (python-docx _LatentStyle).
+#[pyclass(name = "LatentStyle", unsendable)]
+pub struct PyLatentStyle {
+    pub tpl: Py<PyDocxTemplate>,
+    pub name: String,
+}
+
+impl PyLatentStyle {
+    fn read<R>(&self, py: Python<'_>, f: impl FnOnce(&crate::xmldom::Element) -> R) -> Option<R> {
+        let name = self.name.clone();
+        with_core(&self.tpl, py, |core| {
+            core.part_dom("word/styles.xml").ok().and_then(|dom| {
+                dom.root
+                    .find("w:latentStyles")
+                    .and_then(|ls| find_lsd_exception(ls, &name))
+                    .map(f)
+            })
+        })
+    }
+
+    fn edit(&self, py: Python<'_>, f: impl FnOnce(&mut crate::xmldom::Element)) -> PyResult<()> {
+        let name = self.name.clone();
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| {
+                for c in ls.children.iter_mut() {
+                    if let crate::xmldom::Node::Elem(e) = c {
+                        if e.name == "w:lsdException" && e.get_attr("w:name") == Some(name.as_str()) {
+                            f(e);
+                            return;
+                        }
+                    }
+                }
+            })
+        })
+        .map_err(py_err)
+    }
+}
+
+#[pymethods]
+impl PyLatentStyle {
+    #[getter]
+    fn hidden(&self, py: Python<'_>) -> Option<bool> {
+        self.read(py, |el| onoff_attr(el, "w:semiHidden")).flatten()
+    }
+
+    #[setter]
+    fn set_hidden(&self, py: Python<'_>, v: Option<bool>) -> PyResult<()> {
+        self.edit(py, |el| set_onoff_attr(el, "w:semiHidden", v))
+    }
+
+    #[getter]
+    fn locked(&self, py: Python<'_>) -> Option<bool> {
+        self.read(py, |el| onoff_attr(el, "w:locked")).flatten()
+    }
+
+    #[setter]
+    fn set_locked(&self, py: Python<'_>, v: Option<bool>) -> PyResult<()> {
+        self.edit(py, |el| set_onoff_attr(el, "w:locked", v))
+    }
+
+    #[getter]
+    fn quick_style(&self, py: Python<'_>) -> Option<bool> {
+        self.read(py, |el| onoff_attr(el, "w:qFormat")).flatten()
+    }
+
+    #[setter]
+    fn set_quick_style(&self, py: Python<'_>, v: Option<bool>) -> PyResult<()> {
+        self.edit(py, |el| set_onoff_attr(el, "w:qFormat", v))
+    }
+
+    #[getter]
+    fn unhide_when_used(&self, py: Python<'_>) -> Option<bool> {
+        self.read(py, |el| onoff_attr(el, "w:unhideWhenUsed")).flatten()
+    }
+
+    #[setter]
+    fn set_unhide_when_used(&self, py: Python<'_>, v: Option<bool>) -> PyResult<()> {
+        self.edit(py, |el| set_onoff_attr(el, "w:unhideWhenUsed", v))
+    }
+
+    #[getter]
+    fn name(&self) -> String {
+        latent_internal2ui(&self.name)
+    }
+
+    #[getter]
+    fn priority(&self, py: Python<'_>) -> Option<i64> {
+        self.read(py, |el| int_attr(el, "w:uiPriority")).flatten()
+    }
+
+    #[setter]
+    fn set_priority(&self, py: Python<'_>, v: Option<i64>) -> PyResult<()> {
+        self.edit(py, |el| set_int_attr(el, "w:uiPriority", v))
+    }
+
+    /// Remove this latent-style exception (python-docx delete).
+    fn delete(&self, py: Python<'_>) -> PyResult<()> {
+        let name = self.name.clone();
+        with_core(&self.tpl, py, |core| {
+            doc::with_latent_styles(core, |ls| {
+                ls.children.retain(|c| {
+                    !matches!(c, crate::xmldom::Node::Elem(e) if e.name == "w:lsdException" && e.get_attr("w:name") == Some(name.as_str()))
+                });
+            })
+        })
+        .map_err(py_err)
     }
 }
 
@@ -1700,9 +2281,10 @@ impl PySettings {
     fn element(&self, py: Python<'_>) -> PyResult<crate::pyxml::PyXmlElement> {
         with_core(&self.tpl, py, |core| doc::ensure_settings_part(core)).map_err(py_err)?;
         Ok(crate::pyxml::PyXmlElement {
-            tpl: self.tpl.clone_ref(py),
+            tpl: Some(self.tpl.clone_ref(py)),
             part: "word/settings.xml".to_string(),
             path: Vec::new(),
+            owned: None,
         })
     }
 
@@ -1735,15 +2317,55 @@ impl PySettings {
 
 // ---------------- inline shapes ----------------
 
-/// An inline shape (read-only snapshot with live lengths).
+/// An inline shape (live proxy over wp:inline).
 #[pyclass(name = "InlineShape", unsendable, skip_from_py_object)]
 pub struct PyInlineShape {
-    #[pyo3(get)]
-    pub width: PyLength,
-    #[pyo3(get)]
-    pub height: PyLength,
-    #[pyo3(get, name = "type")]
-    pub kind: String,
+    pub tpl: Py<PyDocxTemplate>,
+    pub index: usize,
+}
+
+#[pymethods]
+impl PyInlineShape {
+    #[getter]
+    fn width(&self, py: Python<'_>) -> PyResult<PyLength> {
+        let (cx, _) = with_core(&self.tpl, py, |core| doc::inline_shape_extent(core, self.index))
+            .ok_or_else(|| PyRuntimeError::new_err("inline shape not found"))?;
+        Ok(PyLength { emu: cx })
+    }
+
+    #[setter]
+    fn set_width(&self, py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<()> {
+        let emu = crate::pyclasses::extract_length_pub(v)?
+            .ok_or_else(|| PyValueError::new_err("width must be a Length or int EMU"))?;
+        with_core(&self.tpl, py, |core| {
+            doc::inline_shape_set_extent(core, self.index, Some(emu), None)
+        })
+        .map_err(val_err)
+    }
+
+    #[getter]
+    fn height(&self, py: Python<'_>) -> PyResult<PyLength> {
+        let (_, cy) = with_core(&self.tpl, py, |core| doc::inline_shape_extent(core, self.index))
+            .ok_or_else(|| PyRuntimeError::new_err("inline shape not found"))?;
+        Ok(PyLength { emu: cy })
+    }
+
+    #[setter]
+    fn set_height(&self, py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<()> {
+        let emu = crate::pyclasses::extract_length_pub(v)?
+            .ok_or_else(|| PyValueError::new_err("height must be a Length or int EMU"))?;
+        with_core(&self.tpl, py, |core| {
+            doc::inline_shape_set_extent(core, self.index, None, Some(emu))
+        })
+        .map_err(val_err)
+    }
+
+    /// WD_INLINE_SHAPE int (3=PICTURE, 4=LINKED_PICTURE, 12=CHART,
+    /// 15=SMART_ART, -1=NOT_IMPLEMENTED).
+    #[getter(r#type)]
+    fn kind(&self, py: Python<'_>) -> i64 {
+        with_core(&self.tpl, py, |core| doc::inline_shape_kind(core, self.index))
+    }
 }
 
 // ---------------- core properties ----------------
@@ -1824,9 +2446,10 @@ impl PyDocument {
     #[getter]
     pub fn element(&self, py: Python<'_>) -> crate::pyxml::PyXmlElement {
         crate::pyxml::PyXmlElement {
-            tpl: self.tpl.clone_ref(py),
+            tpl: Some(self.tpl.clone_ref(py)),
             part: DOCUMENT_PART.to_string(),
             path: Vec::new(),
+            owned: None,
         }
     }
 
@@ -1949,12 +2572,11 @@ impl PyDocument {
 
     #[getter]
     pub fn inline_shapes(&self, py: Python<'_>) -> Vec<PyInlineShape> {
-        with_core(&self.tpl, py, |core| doc::inline_shapes(core))
-            .into_iter()
-            .map(|(cx, cy, kind)| PyInlineShape {
-                width: PyLength { emu: cx },
-                height: PyLength { emu: cy },
-                kind,
+        let n = with_core(&self.tpl, py, doc::inline_shape_count);
+        (0..n)
+            .map(|index| PyInlineShape {
+                tpl: self.tpl.clone_ref(py),
+                index,
             })
             .collect()
     }

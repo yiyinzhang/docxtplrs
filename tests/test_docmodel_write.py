@@ -130,7 +130,7 @@ def test_section_header_footer():
     s.header.is_linked_to_previous = False
     assert not s.header.is_linked_to_previous
     s.header.add_paragraph("My Header")
-    assert "My Header" in s.header.paragraphs
+    assert "My Header" in [p.text for p in s.header.paragraphs]
     tpl.render({})
     out = io.BytesIO()
     tpl.save(out)

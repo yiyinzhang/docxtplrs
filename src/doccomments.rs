@@ -102,12 +102,109 @@ impl PyComment {
     fn comment_id(&self) -> i64 {
         self.comment_id
     }
+
+    /// Paragraphs of the comment (python-docx Comment.paragraphs).
+    #[getter]
+    fn paragraphs(&self, py: Python<'_>) -> Vec<crate::partblocks::py::PyPartParagraph> {
+        let scope = self.scope();
+        with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_paragraphs(core, &scope)
+        })
+        .into_iter()
+        .map(|p| crate::partblocks::py::PyPartParagraph {
+            tpl: self.tpl.clone_ref(py),
+            scope: p.scope,
+            path: p.path,
+        })
+        .collect()
+    }
+
+    /// Tables of the comment (python-docx Comment.tables).
+    #[getter]
+    fn tables(&self, py: Python<'_>) -> Vec<crate::partblocks::py::PyPartTable> {
+        let scope = self.scope();
+        with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_tables(core, &scope)
+        })
+        .into_iter()
+        .map(|t| crate::partblocks::py::PyPartTable {
+            tpl: self.tpl.clone_ref(py),
+            scope: t.scope,
+            path: t.path,
+        })
+        .collect()
+    }
+
+    /// Append a paragraph to the comment (python-docx Comment.add_paragraph).
+    #[pyo3(signature = (text="", style=None))]
+    fn add_paragraph(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        style: Option<&str>,
+    ) -> PyResult<crate::partblocks::py::PyPartParagraph> {
+        let scope = self.scope();
+        let p = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_add_paragraph(core, &scope, text, style)
+        })
+        .map_err(py_err)?;
+        Ok(crate::partblocks::py::PyPartParagraph {
+            tpl: self.tpl.clone_ref(py),
+            scope: p.scope,
+            path: p.path,
+        })
+    }
+
+    /// Append a rows x cols table of the given total width (Length or int
+    /// EMU) to the comment (python-docx Comment.add_table).
+    fn add_table(
+        &self,
+        py: Python<'_>,
+        rows: usize,
+        cols: usize,
+        width: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::partblocks::py::PyPartTable> {
+        let emu = crate::pyclasses::extract_length_pub(width)?
+            .ok_or_else(|| PyValueError::new_err("width must be a Length or int EMU"))?;
+        let scope = self.scope();
+        let t = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_add_table(core, &scope, rows, cols, emu)
+        })
+        .map_err(py_err)?;
+        Ok(crate::partblocks::py::PyPartTable {
+            tpl: self.tpl.clone_ref(py),
+            scope: t.scope,
+            path: t.path,
+        })
+    }
+
+    /// Paragraphs and tables of the comment in document order (python-docx
+    /// Comment.iter_inner_content).
+    fn iter_inner_content(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let scope = self.scope();
+        let blocks = with_core(&self.tpl, py, |core| {
+            crate::partblocks::scope_blocks(core, &scope)
+        });
+        blocks
+            .into_iter()
+            .map(|b| crate::partblocks::py::block_to_py(py, &self.tpl, b))
+            .collect()
+    }
 }
 
 /// The comments collection.
 #[pyclass(name = "Comments", unsendable)]
 pub struct PyComments {
     pub tpl: Py<PyDocxTemplate>,
+}
+
+impl PyComment {
+    fn scope(&self) -> crate::partblocks::Scope {
+        crate::partblocks::Scope {
+            part: "word/comments.xml".to_string(),
+            comment_id: Some(self.comment_id),
+        }
+    }
 }
 
 #[pymethods]
@@ -130,6 +227,30 @@ impl PyComments {
 
     fn __len__(&self, py: Python<'_>) -> usize {
         self.comment_list(py).len()
+    }
+
+    /// Get the comment with the given id, or `default` (python-docx
+    /// Comments.get).
+    #[pyo3(signature = (comment_id, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        comment_id: i64,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let found = with_core(&self.tpl, py, |core| crate::doc::comment_ids(core))
+            .contains(&comment_id);
+        if found {
+            return Py::new(
+                py,
+                PyComment {
+                    tpl: self.tpl.clone_ref(py),
+                    comment_id,
+                },
+            )
+            .map(|o| o.into_any());
+        }
+        Ok(default.unwrap_or_else(|| py.None()))
     }
 
     /// Add an (unanchored) comment (python-docx comments.add_comment).

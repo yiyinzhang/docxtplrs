@@ -260,8 +260,8 @@ def test_section_first_page_header_footer():
     sec.different_first_page_header_footer = True
     sec.first_page_header.add_paragraph("first hdr")
     sec.first_page_footer.add_paragraph("first ftr")
-    assert sec.first_page_header.paragraphs == ["first hdr"]
-    assert sec.first_page_footer.paragraphs == ["first ftr"]
+    assert [p.text for p in sec.first_page_header.paragraphs] == ["first hdr"]
+    assert [p.text for p in sec.first_page_footer.paragraphs] == ["first ftr"]
     # default header unaffected
     assert sec.header.is_linked_to_previous
     tpl.render({})
@@ -280,8 +280,8 @@ def test_section_even_page_header_footer():
     tpl.settings.odd_and_even_pages_header_footer = True
     sec.even_page_header.add_paragraph("even hdr")
     sec.even_page_footer.add_paragraph("even ftr")
-    assert sec.even_page_header.paragraphs == ["even hdr"]
-    assert sec.even_page_footer.paragraphs == ["even ftr"]
+    assert [p.text for p in sec.even_page_header.paragraphs] == ["even hdr"]
+    assert [p.text for p in sec.even_page_footer.paragraphs] == ["even ftr"]
     tpl.render({})
     out = io.BytesIO()
     tpl.save(out)
@@ -417,3 +417,418 @@ def test_docx_ids_index_after_render():
     tpl.render({"x": "v"})
     assert isinstance(tpl.docx_ids_index, int)
     assert tpl.docx_ids_index >= 1000
+
+
+# ---------------- Comments.get ----------------
+
+def test_comments_get():
+    from helpers import p, run
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(p(run("hello")))))
+    c = tpl.comments.add_comment(text="note", author="A", initials="AI")
+    got = tpl.comments.get(c.comment_id)
+    assert got is not None
+    assert got.text == "note" and got.author == "A" and got.initials == "AI"
+    assert tpl.comments.get(999) is None
+    marker = object()
+    assert tpl.comments.get(999, marker) is marker
+
+
+# ---------------- Hyperlink.url / Hyperlink.runs ----------------
+
+def _hyperlink_tpl():
+    body = (
+        '<w:p><w:hyperlink r:id="rId50" w:anchor="sec1">'
+        '<w:r><w:t>link</w:t></w:r><w:r><w:t>2</w:t></w:r></w:hyperlink>'
+        '<w:r><w:t>plain</w:t></w:r></w:p>'
+    )
+    return DocxTemplate(io.BytesIO(make_docx(
+        body,
+        extra_doc_rels=[(
+            "rId50",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+            "https://example.com",
+            "External",
+        )],
+    )))
+
+
+def test_hyperlink_url_and_runs():
+    tpl = _hyperlink_tpl()
+    para = tpl.paragraphs[0]
+    assert len(para.hyperlinks) == 1
+    h = para.hyperlinks[0]
+    assert h.address == "https://example.com"
+    assert h.fragment == "sec1"
+    assert h.url == "https://example.com#sec1"
+    # paragraph.runs only sees direct runs, hyperlink.runs the nested ones
+    assert [r.text for r in para.runs] == ["plain"]
+    rs = h.runs
+    assert [r.text for r in rs] == ["link", "2"]
+    # the runs are live proxies
+    rs[0].text = "LINK"
+    assert h.text == "LINK2"
+    rs[0].bold = True
+    assert rs[0].bold is True
+    rs[0].font.color.rgb = "FF0000"
+    assert str(rs[0].font.color.rgb) == "FF0000"
+    assert [x for x in rs[0].iter_inner_content()]  # non-empty
+    tpl.render({})
+    xml = saved_part(tpl, "word/document.xml")
+    assert "LINK" in text_of(xml)
+
+
+def test_hyperlink_url_without_fragment():
+    body = (
+        '<w:p><w:hyperlink w:anchor="only"><w:r><w:t>i</w:t></w:r></w:hyperlink></w:p>'
+    )
+    tpl = DocxTemplate(io.BytesIO(make_docx(body)))
+    h = tpl.paragraphs[0].hyperlinks[0]
+    assert h.address == ""
+    assert h.url == "#only"
+
+
+# ---------------- RGBColor / ColorFormat ----------------
+
+def test_rgbcolor_basics():
+    from docxtplrs import RGBColor
+
+    c = RGBColor(0x12, 0x34, 0x56)
+    assert str(c) == "123456"
+    assert repr(c) == "RGBColor(0x12, 0x34, 0x56)"
+    assert c == RGBColor.from_string("123456")
+    assert c == (0x12, 0x34, 0x56)
+    assert c != (0, 0, 0)
+    assert c[0] == 0x12 and c[1] == 0x34 and c[2] == 0x56 and c[-1] == 0x56
+    assert list(c) == [0x12, 0x34, 0x56]
+    assert len(c) == 3
+    assert isinstance(hash(c), int)
+    with pytest.raises(Exception):
+        RGBColor.from_string("nope")
+
+
+def test_color_format_rgb_type_theme():
+    from helpers import p, run
+    from docxtplrs import RGBColor
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(p(run("x")))))
+    r = tpl.paragraphs[0].runs[0]
+    col = r.font.color
+    assert col.type is None and col.rgb is None and col.theme_color is None
+
+    col.rgb = "FF0000"
+    assert col.type == 1 and str(col.rgb) == "FF0000" and col.theme_color is None
+
+    col.theme_color = 5  # MSO_THEME_COLOR.ACCENT_1
+    assert col.type == 2 and col.theme_color == 5
+    # python-docx retains w:val when a theme color is assigned
+    assert str(col.rgb) == "FF0000"
+    tpl.render({})
+    xml = saved_part(tpl, "word/document.xml")
+    assert 'w:themeColor="accent1"' in xml and 'w:val="FF0000"' in xml
+
+    # assigning rgb replaces the whole color element (theme dropped)
+    col.rgb = RGBColor(0x00, 0xFF, 0x00)
+    assert col.type == 1 and col.theme_color is None and str(col.rgb) == "00FF00"
+
+    col.theme_color = 6
+    col.theme_color = None
+    assert col.type is None and col.rgb is None and col.theme_color is None
+
+    with pytest.raises(ValueError):
+        col.theme_color = 99
+
+
+# ---------------- InlineShape setters / type ----------------
+
+def test_inline_shape_setters(tmp_path):
+    from docxtplrs import Mm
+
+    png = tmp_path / "p.png"
+    png.write_bytes(make_png(10, 10))
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("{{p sub }}"))))
+    sd = tpl.new_subdoc()
+    sd.add_picture(str(png), width=Mm(10))
+    tpl.render({"sub": sd})
+    sh = tpl.inline_shapes[0]
+    assert sh.type == 3
+    sh.width = Mm(20)
+    assert sh.width.emu == Mm(20).emu
+    sh.height = Mm(5)
+    assert sh.height.emu == Mm(5).emu
+    out = io.BytesIO()
+    tpl.save(out)
+    xml = read_docx_part(out.getvalue(), "word/document.xml")
+    assert f'cx="{Mm(20).emu}"' in xml and f'cy="{Mm(5).emu}"' in xml
+    # both wp:extent and the picture transform extent are updated
+    assert xml.count(f'cx="{Mm(20).emu}"') >= 2
+
+
+# ---------------- Styles.default / get_by_id / get_style_id ----------------
+
+_STYLES = (
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+    '<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/></w:style>'
+    '<w:style w:type="character" w:default="1" w:styleId="DefaultChar">'
+    '<w:name w:val="Default Paragraph Font"/></w:style>'
+)
+
+
+def _styles_tpl():
+    return DocxTemplate(io.BytesIO(make_docx(tp("x"), styles=_STYLES)))
+
+
+def test_styles_default():
+    st = _styles_tpl().styles
+    assert st.default(1).style_id == "Normal"
+    assert st.default(2).style_id == "DefaultChar"
+    assert st.default(3) is None
+
+
+def test_styles_get_by_id():
+    st = _styles_tpl().styles
+    assert st.get_by_id("H1", 1).style_id == "H1"
+    # type mismatch / unknown id / None all fall back to the default style
+    assert st.get_by_id("H1", 2).style_id == "DefaultChar"
+    assert st.get_by_id("Nope", 1).style_id == "Normal"
+    assert st.get_by_id(None, 1).style_id == "Normal"
+
+
+def test_styles_get_style_id():
+    st = _styles_tpl().styles
+    assert st.get_style_id("heading 1", 1) == "H1"
+    assert st.get_style_id("Normal", 1) is None  # default style of the type
+    assert st.get_style_id(None, 1) is None
+    h1 = st["heading 1"]
+    assert st.get_style_id(h1, 1) == "H1"
+    normal = st["Normal"]
+    assert st.get_style_id(normal, 1) is None
+    with pytest.raises(ValueError):
+        st.get_style_id("heading 1", 2)
+    with pytest.raises(ValueError):
+        st.get_style_id("No Such Style", 1)
+
+
+# ---------------- Header/footer full block container ----------------
+
+def test_hdrftr_full_container():
+    from docxtplrs import Mm
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    h = tpl.sections[0].header
+    assert h.paragraphs == [] and h.tables == []
+
+    p = h.add_paragraph("title")
+    assert p.text == "title"
+    p.alignment = 1  # WD_ALIGN_PARAGRAPH.CENTER
+    assert p.alignment == 1
+    r = p.add_run(" more")
+    r.bold = True
+    r.font.color.rgb = "FF0000"
+    assert r.bold is True
+    assert str(r.font.color.rgb) == "FF0000"
+    assert p.text == "title more"
+
+    p2 = h.add_paragraph("second", style="Normal")
+    assert p2.style == "Normal"
+    p2.text = "second!"
+    assert [q.text for q in h.paragraphs] == ["title more", "second!"]
+    assert len(p.runs) == 2
+
+    t = h.add_table(2, 2, Mm(50))
+    t.cell(0, 0).text = "A"
+    t.cell(1, 1).text = "B"
+    assert [c.text for c in t.rows[0].cells] == ["A", ""]
+    assert t.cell(1, 1).text == "B"
+    row = t.add_row()
+    assert len(t.rows) == 3 and len(row.cells) == 2
+    assert t.cell(0, 0).paragraphs[0].text == "A"
+    t.cell(0, 0).add_paragraph("extra")
+    assert t.cell(0, 0).text == "Aextra"
+    assert len(h.tables) == 1
+
+    kinds = [type(b).__name__ for b in h.iter_inner_content()]
+    assert kinds == ["PartParagraph", "PartParagraph", "PartTable"]
+
+    tpl.render({})
+    out = io.BytesIO()
+    tpl.save(out)
+    hdr = next(n for n in docx_names(out.getvalue()) if "header" in n)
+    xml = read_docx_part(out.getvalue(), hdr)
+    assert "title more" in text_of(xml) and "Aextra" in text_of(xml)
+    assert "<w:tbl>" in xml and 'w:val="center"' in xml
+
+
+def test_hdrftr_paragraph_clear_and_runs():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    f = tpl.sections[0].footer
+    p = f.add_paragraph("abc")
+    p.clear()
+    assert p.text == ""
+    p.add_run("xyz")
+    assert p.text == "xyz"
+    p.runs[0].text = "XYZ"
+    assert p.text == "XYZ"
+
+
+# ---------------- Comment content editing ----------------
+
+def test_comment_content_editing():
+    from helpers import p, run
+    from docxtplrs import Mm
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(p(run("hello")))))
+    c = tpl.comments.add_comment(text="note", author="A", initials="AI")
+    assert [pp.text for pp in c.paragraphs] == ["note"]
+
+    np = c.add_paragraph("more")
+    r = np.add_run("!")
+    r.italic = True
+    assert r.italic is True
+
+    t = c.add_table(1, 2, Mm(40))
+    t.cell(0, 1).text = "cell"
+    assert len(c.tables) == 1
+    assert c.text == "notemore!cell"
+
+    kinds = [type(b).__name__ for b in c.iter_inner_content()]
+    assert kinds == ["PartParagraph", "PartParagraph", "PartTable"]
+
+    tpl.render({})
+    out = io.BytesIO()
+    tpl.save(out)
+    xml = read_docx_part(out.getvalue(), "word/comments.xml")
+    assert "more" in text_of(xml) and "cell" in text_of(xml)
+    assert "<w:i/>" in xml
+
+
+# ---------------- Styles.latent_styles ----------------
+
+def test_latent_styles():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    ls = tpl.styles.latent_styles
+    assert len(ls) == 0
+    assert ls.default_to_hidden is False
+
+    ls.default_to_hidden = True
+    ls.default_to_quick_style = True
+    ls.default_priority = 99
+    ls.load_count = 276
+
+    item = ls.add_latent_style("Heading 1")
+    assert item.name == "Heading 1"
+    assert item.hidden is None and item.priority is None
+    item.hidden = True
+    item.quick_style = False
+    item.priority = 10
+    assert item.hidden is True and item.quick_style is False and item.priority == 10
+
+    assert ls["Heading 1"].hidden is True
+    assert len(ls) == 1
+    assert [s.name for s in ls] == ["Heading 1"]
+    assert ls.default_to_hidden is True
+    assert ls.default_priority == 99 and ls.load_count == 276
+
+    item.locked = True
+    item.locked = None
+    assert item.locked is None
+
+    tpl.render({})
+    xml = saved_part(tpl, "word/styles.xml")
+    assert 'w:defSemiHidden="1"' in xml
+    assert 'w:lsdException' in xml and 'w:name="heading 1"' in xml
+    assert 'w:uiPriority="10"' in xml
+
+    item.delete()
+    assert len(ls) == 0
+    with pytest.raises(KeyError):
+        ls["Heading 1"]
+
+
+# ---------------- OxmlElement / parse_xml / qn ----------------
+
+def test_oxml_element_detached():
+    from docxtplrs import OxmlElement
+
+    el = OxmlElement("w:zoom")
+    el.set("w:percent", "120")
+    assert el.tag == "w:zoom" and el.get("w:percent") == "120"
+    assert el.xml == '<w:zoom w:percent="120"/>'
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    tpl.settings.element.append(el)  # deep-copies the detached element
+    assert tpl.settings.element.find("w:zoom").get("w:percent") == "120"
+    # mutating the detached original afterwards does not affect the part
+    el.set("w:percent", "150")
+    assert tpl.settings.element.find("w:zoom").get("w:percent") == "120"
+    tpl.render({})
+    assert 'w:percent="120"' in saved_part(tpl, "word/settings.xml")
+
+
+def test_parse_xml_detached_tree():
+    from docxtplrs import parse_xml
+
+    frag = parse_xml(f'<w:foo {WNS}><w:bar w:val="1"/></w:foo>')
+    assert frag.tag == "w:foo"
+    bar = frag.find("w:bar")
+    assert bar.get("w:val") == "1"
+    frag.remove(bar)
+    assert frag.find("w:bar") is None
+    frag.append(f'<w:baz {WNS} w:val="2"/>')
+    assert frag.find("w:baz").get("w:val") == "2"
+    other = parse_xml(f'<w:other {WNS}/>')
+    with pytest.raises(ValueError):
+        other.remove(bar)  # different tree
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    tpl.settings.element.append(frag)
+    tpl.render({})
+    assert "w:baz" in saved_part(tpl, "word/settings.xml")
+
+
+def test_qn():
+    from docxtplrs import qn
+
+    assert qn("w:zoom") == "w:zoom"
+    assert qn("r:id") == "r:id"
+    with pytest.raises(ValueError):
+        qn("zoom")
+    with pytest.raises(ValueError):
+        qn("xx:zoom")
+
+
+# ---------------- enums module ----------------
+
+def test_enums_module():
+    from helpers import p, run
+    from docxtplrs import enums
+
+    assert enums.WD_ALIGN_PARAGRAPH.CENTER == 1
+    assert enums.MSO_THEME_COLOR.ACCENT_1 == 5
+    assert enums.MSO_COLOR_TYPE.AUTO == 101
+    assert enums.WD_INLINE_SHAPE.PICTURE == 3
+    assert enums.WD_BREAK_TYPE is enums.WD_BREAK
+    assert enums.WD_STYLE_TYPE.PARAGRAPH == 1
+
+    tpl = DocxTemplate(io.BytesIO(make_docx(p(run("x")))))
+    para = tpl.paragraphs[0]
+    para.alignment = enums.WD_ALIGN_PARAGRAPH.CENTER
+    assert para.alignment == 1
+
+
+# ---------------- Composer input forms ----------------
+
+def test_composer_accepts_path_and_filelike(tmp_path):
+    from docxtplrs import Composer
+
+    master = tmp_path / "m.docx"
+    master.write_bytes(make_docx(tp("master")))
+    other = make_docx(tp("appended"))
+    c = Composer(str(master))
+    c.append(io.BytesIO(other))
+    c.append(other)  # bytes still work
+    out = tmp_path / "out.docx"
+    c.save(str(out))
+    xml = read_docx_part(out.read_bytes(), "word/document.xml")
+    assert "master" in text_of(xml)
+    assert text_of(xml).count("appended") == 2

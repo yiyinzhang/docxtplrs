@@ -638,9 +638,10 @@ impl PyDocxTemplate {
             out.push((
                 rel.id.clone(),
                 crate::pyxml::PyXmlElement {
-                    tpl: slf.clone_ref(py),
+                    tpl: Some(slf.clone_ref(py)),
                     part,
                     path: Vec::new(),
+                    owned: None,
                 },
             ));
         }

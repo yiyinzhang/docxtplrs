@@ -183,3 +183,51 @@ def test_dict_methods():
     body = tp("{{ d.get('x', 'dflt') }}-{{ d.get('a') }}-{{ d.items()|length }}")
     t = text_of(render_xml(body, {"d": {"a": 1}}))
     assert "dflt-1-1" in t
+
+
+# ---------------- jinja2 filter signature parity ----------------
+
+
+def test_replace_count():
+    t = text_of(render_xml(tp("{{ 'aaaaargh'|replace('a', 'b', 2) }}"), {}))
+    assert t == "bbaaargh"
+    t = text_of(render_xml(tp("{{ 'aaa'|replace('a','b',count=2) }}"), {}))
+    assert t == "bba"
+    t = text_of(render_xml(tp("{{ 'aaa'|replace('a','b',0) }}"), {}))
+    assert t == "aaa"
+
+
+def test_int_parity():
+    body = tp(
+        "{{ '42.23'|int }}|{{ 'x'|int }}|{{ 'x'|int(7) }}|{{ 'ff'|int(0,16) }}"
+        "|{{ 'ff'|int(base=16) }}|{{ '0x10'|int(0,0) }}|{{ '1_000'|int }}"
+        "|{{ '1e3'|int }}|{{ '010'|int(0,0) }}|{{ 'nan'|int(5) }}"
+        "|{{ -42.99|int }}|{{ true|int }}|{{ none|int }}"
+    )
+    t = text_of(render_xml(body, {}))
+    assert t == "42|0|7|255|255|16|1000|1000|10|5|-42|1|0"
+
+
+def test_float_parity():
+    body = tp(
+        "{{ '2.5'|float }}|{{ 'x'|float }}|{{ 'x'|float(9) }}"
+        "|{{ 'x'|float(default=9.5) }}|{{ '1_000.5'|float }}"
+        "|{{ true|float }}|{{ 42|float }}|{{ none|float(1.5) }}"
+    )
+    t = text_of(render_xml(body, {}))
+    assert t == "2.5|0.0|9|9.5|1000.5|1.0|42.0|1.5"
+
+
+def test_round_parity():
+    body = tp(
+        "{{ 42.55|round }}|{{ 2.5|round }}|{{ 3.5|round }}|{{ 2.675|round(2) }}"
+        "|{{ 42.55|round(1,'floor') }}|{{ 42.51|round(0,'ceil') }}"
+        "|{{ 1234.5|round(-2) }}|{{ 42|round }}|{{ 42|round(0,'ceil') }}"
+    )
+    t = text_of(render_xml(body, {}))
+    assert t == "43.0|2.0|4.0|2.67|42.5|43.0|1200.0|42|42.0"
+
+
+def test_round_invalid_method():
+    with pytest.raises(TemplateError):
+        render_xml(tp("{{ 1.0|round(0,'bad') }}"), {})

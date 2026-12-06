@@ -194,18 +194,137 @@ pub struct PyColorFormat {
     pub target: FontTarget,
 }
 
+/// python-docx RGBColor: an immutable 3-byte RGB value with tuple semantics.
+#[pyclass(name = "RGBColor", frozen)]
+pub struct PyRGBColor {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+#[pymethods]
+impl PyRGBColor {
+    #[new]
+    fn new(r: u8, g: u8, b: u8) -> Self {
+        PyRGBColor { r, g, b }
+    }
+
+    /// RGBColor.from_string("FF0000")
+    #[staticmethod]
+    fn from_string(rgb_hex: &str) -> PyResult<Self> {
+        let s = rgb_hex.strip_prefix('#').unwrap_or(rgb_hex);
+        if s.len() != 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PyValueError::new_err(format!(
+                "invalid RGB hex string {:?}",
+                rgb_hex
+            )));
+        }
+        let v = u32::from_str_radix(s, 16).unwrap();
+        Ok(PyRGBColor {
+            r: (v >> 16) as u8,
+            g: (v >> 8) as u8,
+            b: v as u8,
+        })
+    }
+
+    fn bytes(&self) -> [u8; 3] {
+        [self.r, self.g, self.b]
+    }
+
+    fn __str__(&self) -> String {
+        format!("{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RGBColor(0x{:02x}, 0x{:02x}, 0x{:02x})", self.r, self.g, self.b)
+    }
+
+    fn __len__(&self) -> usize {
+        3
+    }
+
+    fn __getitem__(&self, index: i64) -> PyResult<u8> {
+        let i = if index < 0 { index + 3 } else { index };
+        match i {
+            0 => Ok(self.r),
+            1 => Ok(self.g),
+            2 => Ok(self.b),
+            _ => Err(pyo3::exceptions::PyIndexError::new_err(
+                "RGBColor index out of range",
+            )),
+        }
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = pyo3::types::PyList::new(py, self.bytes())?;
+        Ok(list.call_method0("__iter__")?.unbind())
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        if let Ok(o) = other.extract::<PyRef<'_, PyRGBColor>>() {
+            return self.bytes() == o.bytes();
+        }
+        // python-docx RGBColor is a tuple subclass: equal to equal tuples
+        if let Ok(seq) = other.try_iter() {
+            let items: Vec<u8> = seq.filter_map(|i| i.ok()?.extract::<u8>().ok()).collect();
+            return items == self.bytes();
+        }
+        false
+    }
+
+    fn __hash__(&self) -> isize {
+        let [r, g, b] = self.bytes();
+        ((r as isize) << 16) ^ ((g as isize) << 8) ^ (b as isize)
+    }
+}
+
 #[pymethods]
 impl PyColorFormat {
-    /// RGB as a 6-digit hex string (e.g. "FF0000"), None when not set.
+    /// RGB as an RGBColor (python-docx), None when unset or "auto".
     #[getter]
-    fn rgb(&self, py: Python<'_>) -> Option<String> {
-        with_core(&self.tpl, py, |core| {
+    fn rgb(&self, py: Python<'_>) -> Option<PyRGBColor> {
+        let hex = with_core(&self.tpl, py, |core| {
             Font {
                 target: self.target.clone(),
             }
             .color_rgb(core)
+        });
+        hex.and_then(|s| PyRGBColor::from_string(&s).ok())
+    }
+
+    /// Theme color as an MSO_THEME_COLOR int, None when not set.
+    #[getter]
+    fn theme_color(&self, py: Python<'_>) -> Option<i64> {
+        with_core(&self.tpl, py, |core| {
+            Font {
+                target: self.target.clone(),
+            }
+            .color_theme(core)
         })
     }
+
+    #[setter]
+    fn set_theme_color(&self, py: Python<'_>, v: Option<i64>) -> PyResult<()> {
+        with_core(&self.tpl, py, |core| {
+            Font {
+                target: self.target.clone(),
+            }
+            .set_color_theme(core, v)
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    /// MSO_COLOR_TYPE int: 1=RGB, 2=THEME, 101=AUTO; None when no color.
+    #[getter(r#type)]
+    fn color_type(&self, py: Python<'_>) -> Option<i64> {
+        with_core(&self.tpl, py, |core| {
+            Font {
+                target: self.target.clone(),
+            }
+            .color_type(core)
+        })
+    }
+
     /// Accepts "FF0000" / "#FF0000" / RGBColor-like (str() = hex); None clears.
     #[setter]
     fn set_rgb(&self, py: Python<'_>, v: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -642,6 +761,27 @@ impl PyHyperlink {
     #[getter]
     fn fragment(&self, py: Python<'_>) -> String {
         with_core(&self.tpl, py, |core| self.handle().fragment(core))
+    }
+
+    /// Full URL: address plus `#fragment` when present (python-docx
+    /// Hyperlink.url).
+    #[getter]
+    fn url(&self, py: Python<'_>) -> String {
+        with_core(&self.tpl, py, |core| self.handle().url(core))
+    }
+
+    /// Runs inside this hyperlink (python-docx Hyperlink.runs).
+    #[getter]
+    fn runs(&self, py: Python<'_>) -> Vec<crate::docmodel::PyRun> {
+        with_core(&self.tpl, py, |core| self.handle().runs(core))
+            .into_iter()
+            .map(|r| crate::docmodel::PyRun {
+                tpl: self.tpl.clone_ref(py),
+                para: r.para,
+                index: r.index,
+                hl: r.hl,
+            })
+            .collect()
     }
 
     /// True when the hyperlink text is broken across pages

@@ -282,6 +282,38 @@ pub fn run_edit<R>(
     })?
 }
 
+/// Read a run nested inside the `hl`-th w:hyperlink of a paragraph.
+pub fn hl_run_read<R>(
+    core: &mut TplCore,
+    para: usize,
+    hl: usize,
+    index: usize,
+    f: impl FnOnce(&Element) -> R,
+) -> Option<R> {
+    para_read(core, para, |p| {
+        nth_direct_ref(p, "w:hyperlink", hl)
+            .and_then(|h| nth_direct_ref(h, "w:r", index))
+            .map(|r| f(r))
+    })
+    .flatten()
+}
+
+/// Edit a run nested inside the `hl`-th w:hyperlink of a paragraph.
+pub fn hl_run_edit<R>(
+    core: &mut TplCore,
+    para: usize,
+    hl: usize,
+    index: usize,
+    f: impl FnOnce(&mut Element) -> R,
+) -> Result<R, String> {
+    para_edit(core, para, |p| {
+        nth_direct(p, "w:hyperlink", hl)
+            .and_then(|h| nth_direct(h, "w:r", index))
+            .map(|r| f(r))
+            .ok_or_else(|| "run not found".to_string())
+    })?
+}
+
 pub fn tbl_read<R>(core: &mut TplCore, index: usize, f: impl FnOnce(&Element) -> R) -> Option<R> {
     let gen = core.doc_gen;
     let mut cur = core.tbl_cursor;
@@ -420,8 +452,24 @@ pub fn with_styles<R>(core: &mut TplCore, f: impl FnOnce(&mut Element) -> R) -> 
     Ok(r)
 }
 
-pub fn find_style_el<'a>(root: &'a Element, style_id: &str) -> Option<&'a Element> {
-    fn walk<'a>(el: &'a Element, style_id: &str) -> Option<&'a Element> {
+/// Run `f` against the w:latentStyles element of styles.xml, creating it
+/// (in schema position, before the first w:style) when missing.
+pub fn with_latent_styles<R>(core: &mut TplCore, f: impl FnOnce(&mut Element) -> R) -> Result<R, String> {
+    with_styles(core, |root| {
+        if root.find("w:latentStyles").is_none() {
+            let pos = root
+                .children
+                .iter()
+                .position(|c| matches!(c, Node::Elem(e) if e.name == "w:style"))
+                .unwrap_or(root.children.len());
+            root.children
+                .insert(pos, Node::Elem(Element::new("w:latentStyles")));
+        }
+        f(root.find_mut("w:latentStyles").unwrap())
+    })
+}
+
+pub fn find_style_el<'a>(root: &'a Element, style_id: &str) -> Option<&'a Element> {    fn walk<'a>(el: &'a Element, style_id: &str) -> Option<&'a Element> {
         for c in &el.children {
             if let Node::Elem(e) = c {
                 if e.name == "w:style" && e.get_attr("w:styleId") == Some(style_id) {
@@ -779,6 +827,36 @@ pub const TAB_LEADER: &[(i64, &str)] = &[
 /// WD_CELL_VERTICAL_ALIGNMENT
 pub const VALIGN: &[(i64, &str)] = &[(0, "top"), (1, "center"), (3, "bottom"), (101, "both")];
 
+/// MSO_THEME_COLOR (int, canonical xml name) pairs.
+pub const THEME_COLOR: &[(i64, &str)] = &[
+    (1, "dark1"),
+    (2, "light1"),
+    (3, "dark2"),
+    (4, "light2"),
+    (5, "accent1"),
+    (6, "accent2"),
+    (7, "accent3"),
+    (8, "accent4"),
+    (9, "accent5"),
+    (10, "accent6"),
+    (11, "hyperlink"),
+    (12, "followedHyperlink"),
+    (14, "background1"),
+    (16, "background2"),
+];
+
+fn theme_color_from_xml(s: &str) -> Option<i64> {
+    match s {
+        "text1" => Some(1),
+        "text2" => Some(3),
+        _ => THEME_COLOR.iter().find(|(_, n)| *n == s).map(|(i, _)| *i),
+    }
+}
+
+fn theme_color_to_xml(v: i64) -> Option<&'static str> {
+    THEME_COLOR.iter().find(|(i, _)| *i == v).map(|(_, n)| *n)
+}
+
 /// WD_ROW_HEIGHT_RULE
 pub const HRULE: &[(i64, &str)] = &[(0, "auto"), (1, "atLeast"), (2, "exact")];
 
@@ -799,7 +877,9 @@ pub const TBL_ALIGN: &[(i64, &str)] = &[(0, "left"), (1, "center"), (2, "right")
 /// What a Font/ColorFormat is attached to.
 #[derive(Debug, Clone)]
 pub enum FontTarget {
-    Run { para: usize, index: usize },
+    Run { para: usize, index: usize, hl: Option<usize> },
+    /// A run in a non-body part (header/footer/comment), by element path.
+    PartRun { part: String, comment_id: Option<i64>, path: Vec<usize> },
     Style { style_id: String },
 }
 
@@ -974,7 +1054,21 @@ impl Font {
         f: impl FnOnce(&mut Element) -> R,
     ) -> Result<R, String> {
         match &self.target {
-            FontTarget::Run { para, index } => run_edit(core, *para, *index, |r| f(ensure_rpr(r))),
+            FontTarget::Run { para, index, hl } => {
+                let run = Run { para: *para, index: *index, hl: *hl };
+                run.edit(core, |r| f(ensure_rpr(r)))
+            }
+            FontTarget::PartRun { part, comment_id, path } => {
+                let scope = crate::partblocks::Scope {
+                    part: part.clone(),
+                    comment_id: *comment_id,
+                };
+                scope.edit(core, |root| {
+                    crate::partblocks::elem_at_path_mut(root, path)
+                        .map(|r| f(ensure_rpr(r)))
+                        .ok_or_else(|| "run not found".to_string())
+                })?
+            }
             FontTarget::Style { style_id } => style_edit(core, style_id, |el| {
                 if el.find("w:rPr").is_none() {
                     el.children.push(Node::Elem(Element::new("w:rPr")));
@@ -986,8 +1080,22 @@ impl Font {
 
     pub fn read_rpr<R>(&self, core: &mut TplCore, f: impl FnOnce(&Element) -> R) -> Option<R> {
         match &self.target {
-            FontTarget::Run { para, index } => {
-                run_read(core, *para, *index, |r| r.find("w:rPr").map(|e| f(e))).flatten()
+            FontTarget::Run { para, index, hl } => {
+                let run = Run { para: *para, index: *index, hl: *hl };
+                run.read(core, |r| r.find("w:rPr").map(|e| f(e))).flatten()
+            }
+            FontTarget::PartRun { part, comment_id, path } => {
+                let scope = crate::partblocks::Scope {
+                    part: part.clone(),
+                    comment_id: *comment_id,
+                };
+                scope
+                    .read(core, |root| {
+                        crate::partblocks::elem_at_path(root, path)
+                            .and_then(|r| r.find("w:rPr"))
+                            .map(|e| f(e))
+                    })
+                    .flatten()
             }
             FontTarget::Style { style_id } => {
                 style_read(core, style_id, |el| el.find("w:rPr").map(|e| f(e))).flatten()
@@ -1133,7 +1241,67 @@ impl Font {
     }
     /// hex: 6-digit uppercase hex string; None clears.
     pub fn set_color_rgb(&self, core: &mut TplCore, hex: Option<String>) -> Result<(), String> {
-        self.edit_rpr(core, |rpr| attr_set(rpr, "w:color", "w:val", hex.as_deref()))
+        self.edit_rpr(core, |rpr| {
+            // python-docx replaces the whole w:color element (dropping any
+            // themeColor/tint/shade) instead of just overwriting w:val.
+            rpr.children.retain(|c| !matches!(c, Node::Elem(e) if e.name == "w:color"));
+            if let Some(hex) = &hex {
+                let mut c = Element::new("w:color");
+                c.set_attr("w:val", hex);
+                rpr.children.push(Node::Elem(c));
+            }
+        })
+    }
+
+    /// Theme color as an MSO_THEME_COLOR int (w:color@w:themeColor).
+    pub fn color_theme(&self, core: &mut TplCore) -> Option<i64> {
+        self.read_rpr(core, |rpr| {
+            rpr.find("w:color")
+                .and_then(|c| c.get_attr("w:themeColor"))
+                .and_then(theme_color_from_xml)
+        })
+        .flatten()
+    }
+
+    /// Set the theme color (keeps any w:val like python-docx); None removes
+    /// w:color entirely.
+    pub fn set_color_theme(&self, core: &mut TplCore, v: Option<i64>) -> Result<(), String> {
+        let name = match v {
+            None => None,
+            Some(i) => Some(
+                theme_color_to_xml(i)
+                    .ok_or_else(|| format!("invalid MSO_THEME_COLOR value {}", i))?,
+            ),
+        };
+        self.edit_rpr(core, |rpr| {
+            match name {
+                None => {
+                    rpr.children.retain(|c| !matches!(c, Node::Elem(e) if e.name == "w:color"));
+                }
+                Some(n) => {
+                    if rpr.find("w:color").is_none() {
+                        rpr.children.push(Node::Elem(Element::new("w:color")));
+                    }
+                    rpr.find_mut("w:color").unwrap().set_attr("w:themeColor", n);
+                }
+            }
+        })
+    }
+
+    /// MSO_COLOR_TYPE: 1=RGB, 2=THEME, 101=AUTO; None when no w:color.
+    pub fn color_type(&self, core: &mut TplCore) -> Option<i64> {
+        self.read_rpr(core, |rpr| {
+            rpr.find("w:color").map(|c| {
+                if c.get_attr("w:themeColor").is_some() {
+                    2
+                } else if c.get_attr("w:val") == Some("auto") {
+                    101
+                } else {
+                    1
+                }
+            })
+        })
+        .flatten()
     }
 }
 
@@ -1492,6 +1660,40 @@ pub enum RunItem {
     RenderedPageBreak,
 }
 
+/// Extract the inner-content items of a run element; w:drawing items carry
+/// the drawing's child index within the run.
+fn run_inner_items(r: &Element) -> Vec<RunItem> {
+    let mut items: Vec<RunItem> = Vec::new();
+    let mut cur = String::new();
+    for (i, c) in r.children.iter().enumerate() {
+        if let Node::Elem(e) = c {
+            match e.name.as_str() {
+                "w:t" => cur.push_str(&e.text_content()),
+                "w:tab" => cur.push('\t'),
+                "w:br" | "w:cr" => cur.push('\n'),
+                "w:noBreakHyphen" => cur.push('\u{2011}'),
+                "w:drawing" => {
+                    if !cur.is_empty() {
+                        items.push(RunItem::Text(std::mem::take(&mut cur)));
+                    }
+                    items.push(RunItem::Drawing(vec![i]));
+                }
+                "w:lastRenderedPageBreak" => {
+                    if !cur.is_empty() {
+                        items.push(RunItem::Text(std::mem::take(&mut cur)));
+                    }
+                    items.push(RunItem::RenderedPageBreak);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !cur.is_empty() {
+        items.push(RunItem::Text(cur));
+    }
+    items
+}
+
 /// Pure-Rust paragraph handle (body-level w:p by index).
 #[derive(Debug, Clone, Copy)]
 pub struct Paragraph {
@@ -1577,7 +1779,7 @@ impl Paragraph {
             p.children.push(Node::Elem(r));
             n
         })?;
-        Ok(Run { para: index, index: n })
+        Ok(Run { para: index, index: n, hl: None })
     }
 
     pub fn paragraph_format(self) -> ParagraphFormat {
@@ -1752,20 +1954,28 @@ impl Paragraph {
 
 // ---------------------------------------------------------------- Run handle
 
-/// Pure-Rust run handle (w:r by paragraph/run index).
+/// Pure-Rust run handle (w:r by paragraph/run index). With `hl` set, the run
+/// is addressed inside the hl-th w:hyperlink of the paragraph instead.
 #[derive(Debug, Clone, Copy)]
 pub struct Run {
     pub para: usize,
     pub index: usize,
+    pub hl: Option<usize>,
 }
 
 impl Run {
     pub fn read<R>(self, core: &mut TplCore, f: impl FnOnce(&Element) -> R) -> Option<R> {
-        run_read(core, self.para, self.index, f)
+        match self.hl {
+            Some(hl) => hl_run_read(core, self.para, hl, self.index, f),
+            None => run_read(core, self.para, self.index, f),
+        }
     }
 
     pub fn edit<R>(self, core: &mut TplCore, f: impl FnOnce(&mut Element) -> R) -> Result<R, String> {
-        run_edit(core, self.para, self.index, f)
+        match self.hl {
+            Some(hl) => hl_run_edit(core, self.para, hl, self.index, f),
+            None => run_edit(core, self.para, self.index, f),
+        }
     }
 
     pub fn text(self, core: &mut TplCore) -> String {
@@ -1944,6 +2154,7 @@ impl Run {
             target: FontTarget::Run {
                 para: self.para,
                 index: self.index,
+                hl: self.hl,
             },
         }
     }
@@ -2023,6 +2234,41 @@ impl Run {
                 Node::Elem(e) => e,
                 _ => return None,
             };
+            if let Some(hl) = self.hl {
+                let mut hseen = 0usize;
+                let mut h_pos = None;
+                for (i, c) in p.children.iter().enumerate() {
+                    if matches!(c, Node::Elem(e) if e.name == "w:hyperlink") {
+                        if hseen == hl {
+                            h_pos = Some(i);
+                            break;
+                        }
+                        hseen += 1;
+                    }
+                }
+                let h_pos = h_pos?;
+                let h = match &p.children[h_pos] {
+                    Node::Elem(e) => e,
+                    _ => return None,
+                };
+                let mut seen = 0usize;
+                let mut r_pos = None;
+                for (i, c) in h.children.iter().enumerate() {
+                    if matches!(c, Node::Elem(e) if e.name == "w:r") {
+                        if seen == self.index {
+                            r_pos = Some(i);
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+                let r_pos = r_pos?;
+                let r = match &h.children[r_pos] {
+                    Node::Elem(e) => e,
+                    _ => return None,
+                };
+                return Some((vec![p_pos, h_pos, r_pos], run_inner_items(r)));
+            }
             let mut seen = 0usize;
             let mut r_pos = None;
             for (i, c) in p.children.iter().enumerate() {
@@ -2039,35 +2285,7 @@ impl Run {
                 Node::Elem(e) => e,
                 _ => return None,
             };
-            let mut items: Vec<RunItem> = Vec::new();
-            let mut cur = String::new();
-            for (i, c) in r.children.iter().enumerate() {
-                if let Node::Elem(e) = c {
-                    match e.name.as_str() {
-                        "w:t" => cur.push_str(&e.text_content()),
-                        "w:tab" => cur.push('\t'),
-                        "w:br" | "w:cr" => cur.push('\n'),
-                        "w:noBreakHyphen" => cur.push('\u{2011}'),
-                        "w:drawing" => {
-                            if !cur.is_empty() {
-                                items.push(RunItem::Text(std::mem::take(&mut cur)));
-                            }
-                            items.push(RunItem::Drawing(vec![i]));
-                        }
-                        "w:lastRenderedPageBreak" => {
-                            if !cur.is_empty() {
-                                items.push(RunItem::Text(std::mem::take(&mut cur)));
-                            }
-                            items.push(RunItem::RenderedPageBreak);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !cur.is_empty() {
-                items.push(RunItem::Text(cur));
-            }
-            Some((vec![p_pos, r_pos], items))
+            Some((vec![p_pos, r_pos], run_inner_items(r)))
         })
         .flatten();
         let Some((tail, items)) = path_and_items else {
@@ -2225,6 +2443,37 @@ impl Hyperlink {
         self.read(core, |h| h.get_attr("w:anchor").map(|s| s.to_string()))
             .flatten()
             .unwrap_or_default()
+    }
+
+    /// Full URL: address plus `#fragment` when a fragment is present
+    /// (python-docx Hyperlink.url).
+    pub fn url(self, core: &mut TplCore) -> String {
+        let address = self.address(core);
+        let fragment = self.fragment(core);
+        if fragment.is_empty() {
+            address
+        } else {
+            format!("{}#{}", address, fragment)
+        }
+    }
+
+    /// Runs inside this hyperlink (python-docx Hyperlink.runs).
+    pub fn runs(self, core: &mut TplCore) -> Vec<Run> {
+        let n = self
+            .read(core, |h| {
+                h.children
+                    .iter()
+                    .filter(|c| matches!(c, Node::Elem(e) if e.name == "w:r"))
+                    .count()
+            })
+            .unwrap_or(0);
+        (0..n)
+            .map(|i| Run {
+                para: self.para,
+                index: i,
+                hl: Some(self.index),
+            })
+            .collect()
     }
 
     /// True when the hyperlink text is broken across pages
@@ -3736,7 +3985,7 @@ fn remove_hdrftr_reference(core: &mut TplCore, section_idx: usize, kind: &str) -
     })
 }
 
-fn create_hdrftr_part(core: &mut TplCore, section_idx: usize, kind: &str) -> Result<(), String> {
+pub fn create_hdrftr_part(core: &mut TplCore, section_idx: usize, kind: &str) -> Result<(), String> {
     let (wtype, base) = split_kind(kind);
     let pkg = core.package.as_mut().ok_or("package not loaded")?;
     // find next part number
@@ -3793,53 +4042,6 @@ impl HdrFtr {
                 create_hdrftr_part(core, self.section, &self.kind)?;
             }
         }
-        Ok(())
-    }
-
-    /// Texts of the paragraphs in this header/footer part.
-    pub fn paragraphs(&self, core: &mut TplCore) -> Vec<String> {
-        match find_hdrftr_part(core, self.section, &self.kind) {
-            Some((_, part)) => {
-                let xml = core
-                    .package
-                    .as_ref()
-                    .and_then(|p| p.get_string(&part));
-                xml.and_then(|x| Document::parse(&x).ok())
-                    .map(|dom| {
-                        let mut out = Vec::new();
-                        let mut paras: Vec<&Element> = Vec::new();
-                        dom.root.iter_descendants("w:p", &mut paras);
-                        for p in paras {
-                            out.push(element_text(p));
-                        }
-                        out
-                    })
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
-        }
-    }
-
-    pub fn add_paragraph(&self, core: &mut TplCore, text: &str) -> Result<(), String> {
-        if find_hdrftr_part(core, self.section, &self.kind).is_none() {
-            create_hdrftr_part(core, self.section, &self.kind)?;
-        }
-        let (_, part) = find_hdrftr_part(core, self.section, &self.kind)
-            .ok_or("cannot create header/footer part")?;
-        let pkg = core.package.as_mut().ok_or("package not loaded")?;
-        let mut xml = pkg.get_string(&part).unwrap_or_default();
-        let para = format!(
-            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-            crate::richtext::html_escape(text)
-        );
-        let close = format!("</w:{}>", if split_kind(&self.kind).1 == "header" { "hdr" } else { "ftr" });
-        if let Some(pos) = xml.rfind(&close) {
-            xml.insert_str(pos, &para);
-        } else {
-            return Err("invalid header/footer part".into());
-        }
-        let enc = pkg.encoding_of(&part);
-        pkg.set(&part, crate::package::encode_part_owned(xml, &enc));
         Ok(())
     }
 }
@@ -4022,8 +4224,34 @@ impl Style {
 }
 
 /// All style ids in document order.
-pub fn style_ids(core: &mut TplCore) -> Vec<String> {
-    core.part_dom("word/styles.xml")
+/// The id of the default style for a type (w:style@w:default="1"), if any.
+pub fn default_style_id(core: &mut TplCore, type_str: &str) -> Option<String> {
+    core.part_dom("word/styles.xml").ok().and_then(|dom| {
+        dom.root.children.iter().find_map(|c| {
+            let Node::Elem(e) = c else { return None };
+            if e.name != "w:style" || e.get_attr("w:type") != Some(type_str) {
+                return None;
+            }
+            let d = e.get_attr("w:default").unwrap_or("");
+            if matches!(d, "1" | "true" | "on") {
+                e.get_attr("w:styleId").map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// (w:type, is_default) of a style, None when the style doesn't exist.
+pub fn style_type_and_default(core: &mut TplCore, style_id: &str) -> Option<(String, bool)> {
+    style_read(core, style_id, |el| {
+        let ty = el.get_attr("w:type").unwrap_or("").to_string();
+        let d = el.get_attr("w:default").unwrap_or("");
+        (ty, matches!(d, "1" | "true" | "on"))
+    })
+}
+
+pub fn style_ids(core: &mut TplCore) -> Vec<String> {    core.part_dom("word/styles.xml")
         .map(|dom| {
             let mut out = Vec::new();
             fn walk(el: &Element, out: &mut Vec<String>) {
@@ -4166,24 +4394,153 @@ pub fn set_core_property(core: &mut TplCore, tag: &str, value: &str) -> Result<(
 // ---------------------------------------------------------------- inline shapes
 
 /// (width EMU, height EMU, kind) of each inline shape (wp:inline).
-pub fn inline_shapes(core: &mut TplCore) -> Vec<(i64, i64, String)> {
-    core.document_dom()
-        .map(|doc| {
-            let mut out = Vec::new();
-            let mut inlines: Vec<&Element> = Vec::new();
-            doc.root.iter_descendants("wp:inline", &mut inlines);
-            for il in inlines {
-                let mut cx = 0;
-                let mut cy = 0;
-                if let Some(ext) = il.find("wp:extent") {
-                    cx = ext.get_attr("cx").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    cy = ext.get_attr("cy").and_then(|v| v.parse().ok()).unwrap_or(0);
+/// Path of the index-th wp:inline descendant (pre-order), as element-child
+/// indices from the document root.
+fn inline_path(root: &Element, index: usize) -> Option<Vec<usize>> {
+    fn walk(e: &Element, index: usize, seen: &mut usize, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+        for (i, c) in e.children.iter().enumerate() {
+            let Node::Elem(ch) = c else { continue };
+            path.push(i);
+            if ch.name == "wp:inline" {
+                if *seen == index {
+                    return Some(path.clone());
                 }
-                out.push((cx, cy, "picture".to_string()));
+                *seen += 1;
             }
-            out
+            if let Some(p) = walk(ch, index, seen, path) {
+                return Some(p);
+            }
+            path.pop();
+        }
+        None
+    }
+    walk(root, index, &mut 0, &mut Vec::new())
+}
+
+fn elem_at_path<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
+    let mut cur = root;
+    for &i in path {
+        cur = match cur.children.get(i) {
+            Some(Node::Elem(e)) => e,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn elem_at_path_mut<'a>(root: &'a mut Element, path: &[usize]) -> Option<&'a mut Element> {
+    let mut cur = root;
+    for &i in path {
+        cur = match cur.children.get_mut(i) {
+            Some(Node::Elem(e)) => e,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn find_descendant_mut<'a>(e: &'a mut Element, name: &str) -> Option<&'a mut Element> {
+    for c in e.children.iter_mut() {
+        if let Node::Elem(ch) = c {
+            if ch.name == name {
+                return Some(ch);
+            }
+            if let Some(found) = find_descendant_mut(ch, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn inline_shape_count(core: &mut TplCore) -> usize {
+    core.document_dom()
+        .map(|dom| {
+            let mut v = Vec::new();
+            dom.root.iter_descendants("wp:inline", &mut v);
+            v.len()
         })
-        .unwrap_or_default()
+        .unwrap_or(0)
+}
+
+/// (cx, cy) of the shape's wp:extent, in EMU.
+pub fn inline_shape_extent(core: &mut TplCore, index: usize) -> Option<(i64, i64)> {
+    let dom = core.document_dom().ok()?;
+    let path = inline_path(&dom.root, index)?;
+    let il = elem_at_path(&dom.root, &path)?;
+    let ext = il.find("wp:extent")?;
+    let cx = ext.get_attr("cx")?.parse().ok()?;
+    let cy = ext.get_attr("cy")?.parse().ok()?;
+    Some((cx, cy))
+}
+
+/// WD_INLINE_SHAPE int: 3=PICTURE, 4=LINKED_PICTURE, 12=CHART,
+/// 15=SMART_ART, -1=NOT_IMPLEMENTED.
+pub fn inline_shape_kind(core: &mut TplCore, index: usize) -> i64 {
+    let Ok(dom) = core.document_dom() else { return -1 };
+    let Some(path) = inline_path(&dom.root, index) else { return -1 };
+    let Some(il) = elem_at_path(&dom.root, &path) else { return -1 };
+    let mut pics = Vec::new();
+    il.iter_descendants("pic:pic", &mut pics);
+    if !pics.is_empty() {
+        let mut blips = Vec::new();
+        il.iter_descendants("a:blip", &mut blips);
+        if blips.iter().any(|b| b.get_attr("r:link").is_some()) {
+            return 4;
+        }
+        return 3;
+    }
+    let mut gd = Vec::new();
+    il.iter_descendants("a:graphicData", &mut gd);
+    if let Some(uri) = gd.first().and_then(|g| g.get_attr("uri")) {
+        if uri.contains("/chart") {
+            return 12;
+        }
+        if uri.contains("/diagram") {
+            return 15;
+        }
+    }
+    -1
+}
+
+/// Set wp:extent (and the picture's a:xfrm/a:ext, like python-docx) of the
+/// index-th inline shape.
+pub fn inline_shape_set_extent(
+    core: &mut TplCore,
+    index: usize,
+    cx: Option<i64>,
+    cy: Option<i64>,
+) -> Result<(), String> {
+    {
+        let dom = core.document_dom()?;
+        let path = inline_path(&dom.root, index).ok_or("inline shape not found")?;
+        let il = elem_at_path_mut(&mut dom.root, &path).ok_or("inline shape not found")?;
+        if let Some(ext) = il.find_mut("wp:extent") {
+            if let Some(cx) = cx {
+                ext.set_attr("cx", &cx.to_string());
+            }
+            if let Some(cy) = cy {
+                ext.set_attr("cy", &cy.to_string());
+            }
+        }
+        let is_picture = {
+            let mut pics = Vec::new();
+            il.iter_descendants("pic:pic", &mut pics);
+            !pics.is_empty()
+        };
+        if is_picture {
+            if let Some(ext) = find_descendant_mut(il, "a:ext") {
+                if let Some(cx) = cx {
+                    ext.set_attr("cx", &cx.to_string());
+                }
+                if let Some(cy) = cy {
+                    ext.set_attr("cy", &cy.to_string());
+                }
+            }
+        }
+    }
+    core.mark_doc_dirty();
+    Ok(())
 }
 
 // ---------------------------------------------------------------- comments
@@ -4533,7 +4890,7 @@ mod tests {
         assert_eq!(paras[1].text(&mut core), "rust");
         // runs
         assert_eq!(paras[0].run_count(&mut core), 1);
-        let run0 = Run { para: 0, index: 0 };
+        let run0 = Run { para: 0, index: 0, hl: None };
         run0.set_text(&mut core, "hi").unwrap();
         assert_eq!(run0.text(&mut core), "hi");
         // run font tri-state

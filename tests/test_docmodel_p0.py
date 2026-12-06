@@ -79,7 +79,7 @@ def test_font_size_name_color():
     f.name = "Consolas"
     assert f.name == "Consolas"
     f.color.rgb = "#ff0000"
-    assert f.color.rgb == "FF0000"
+    assert str(f.color.rgb) == "FF0000"
     f.color.rgb = None
     assert f.color.rgb is None
     xml = saved_xml(tpl)

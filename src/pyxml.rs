@@ -13,20 +13,27 @@ use crate::xmldom::{Document, Element, Node};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn py_err(e: String) -> PyErr {
     PyRuntimeError::new_err(e)
 }
 
-/// An XML element inside a docx part (live proxy, lxml-inspired).
+/// An XML element (live proxy, lxml-inspired), either attached to a docx
+/// part of a template or detached (owned tree from OxmlElement/parse_xml).
 #[pyclass(name = "XmlElement", unsendable, skip_from_py_object)]
 pub struct PyXmlElement {
-    pub tpl: Py<PyDocxTemplate>,
-    /// Part path inside the package, e.g. "word/settings.xml".
+    /// None for detached elements.
+    pub tpl: Option<Py<PyDocxTemplate>>,
+    /// Part path inside the package, e.g. "word/settings.xml" ("" when
+    /// detached).
     pub part: String,
     /// Path from the part root: each entry is the index among *element*
     /// children (text nodes are skipped).
     pub path: Vec<usize>,
+    /// Root of a detached tree, shared with all proxies into it.
+    pub owned: Option<Rc<RefCell<Element>>>,
 }
 
 fn nav<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
@@ -93,20 +100,34 @@ impl PyXmlElement {
         let mut path = self.path.clone();
         path.push(idx);
         PyXmlElement {
-            tpl: self.tpl.clone_ref(py),
+            tpl: self.tpl.as_ref().map(|t| t.clone_ref(py)),
             part: self.part.clone(),
             path,
+            owned: self.owned.clone(),
         }
     }
 
     fn read<R>(&self, py: Python<'_>, f: impl FnOnce(&Element) -> R) -> PyResult<R> {
-        with_core(&self.tpl, py, |core| {
+        if let Some(root) = &self.owned {
+            let root = root.borrow();
+            let el = nav(&root, &self.path).ok_or_else(|| py_err("element not found".to_string()))?;
+            return Ok(f(el));
+        }
+        let tpl = self.tpl.as_ref().expect("attached element has a template");
+        with_core(tpl, py, |core| {
             read_el(core, &self.part, &self.path, f).map_err(py_err)
         })
     }
 
     fn edit<R>(&self, py: Python<'_>, f: impl FnOnce(&mut Element) -> R) -> PyResult<R> {
-        with_core(&self.tpl, py, |core| {
+        if let Some(root) = &self.owned {
+            let mut root = root.borrow_mut();
+            let el = nav_mut(&mut root, &self.path)
+                .ok_or_else(|| py_err("element not found".to_string()))?;
+            return Ok(f(el));
+        }
+        let tpl = self.tpl.as_ref().expect("attached element has a template");
+        with_core(tpl, py, |core| {
             edit_el(core, &self.part, &self.path, f).map_err(py_err)
         })
     }
@@ -116,10 +137,22 @@ impl PyXmlElement {
 fn fragment_element(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Element> {
     if let Ok(b) = obj.cast::<PyXmlElement>() {
         // clone from its source of truth so cross-part/cross-template works
-        let (tpl, part, path) = {
+        let (tpl, part, path, owned) = {
             let xel = b.borrow();
-            (xel.tpl.clone_ref(py), xel.part.clone(), xel.path.clone())
+            (
+                xel.tpl.as_ref().map(|t| t.clone_ref(py)),
+                xel.part.clone(),
+                xel.path.clone(),
+                xel.owned.clone(),
+            )
         };
+        if let Some(root) = owned {
+            let root = root.borrow();
+            return nav(&root, &path)
+                .cloned()
+                .ok_or_else(|| py_err("element not found".to_string()));
+        }
+        let tpl = tpl.expect("attached element has a template");
         return with_core(&tpl, py, |core| {
             read_el(core, &part, &path, |e| e.clone()).map_err(py_err)
         });
@@ -259,11 +292,17 @@ impl PyXmlElement {
 
     /// Remove a direct child previously obtained from this element.
     fn remove(&self, py: Python<'_>, child: Bound<'_, PyXmlElement>) -> PyResult<()> {
-        let (cpart, cpath) = {
+        let (cpart, cpath, cowned) = {
             let c = child.borrow();
-            (c.part.clone(), c.path.clone())
+            (c.part.clone(), c.path.clone(), c.owned.clone())
         };
-        if cpart != self.part
+        let same_tree = match (&self.owned, &cowned) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_tree
+            || cpart != self.part
             || cpath.len() != self.path.len() + 1
             || cpath[..self.path.len()] != self.path[..]
         {
@@ -301,6 +340,70 @@ impl PyXmlElement {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        if self.owned.is_some() {
+            return Ok(format!("<XmlElement {}>", self.tag(py)?));
+        }
         Ok(format!("<XmlElement {} of {}>", self.tag(py)?, self.part))
     }
+}
+
+/// python-docx OxmlElement: a new detached element with the given
+/// (prefix-qualified) tag.
+#[pyfunction]
+#[pyo3(name = "OxmlElement")]
+pub fn oxml_element(tag: &str) -> PyXmlElement {
+    PyXmlElement {
+        tpl: None,
+        part: String::new(),
+        path: Vec::new(),
+        owned: Some(Rc::new(RefCell::new(Element::new(tag)))),
+    }
+}
+
+/// python-docx parse_xml: parse an XML string into a detached element tree.
+#[pyfunction]
+pub fn parse_xml(xml: &str) -> PyResult<PyXmlElement> {
+    let dom = Document::parse(xml)
+        .map_err(|e| PyValueError::new_err(format!("invalid XML: {}", e)))?;
+    Ok(PyXmlElement {
+        tpl: None,
+        part: String::new(),
+        path: Vec::new(),
+        owned: Some(Rc::new(RefCell::new(dom.root))),
+    })
+}
+
+/// Namespace prefixes known to docxtplrs (docx.oxml.ns.nsmap subset).
+const NSMAP: &[(&str, &str)] = &[
+    ("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+    ("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+    ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("pic", "http://schemas.openxmlformats.org/drawingml/2006/picture"),
+    ("cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"),
+    ("dc", "http://purl.org/dc/elements/1.1/"),
+    ("dcterms", "http://purl.org/dc/terms/"),
+    ("vt", "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"),
+    ("w14", "http://schemas.microsoft.com/office/word/2010/wordml"),
+    ("w15", "http://schemas.microsoft.com/office/word/2012/wordml"),
+    ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("v", "urn:schemas-microsoft-com:vml"),
+    ("o", "urn:schemas-microsoft-com:office:office"),
+];
+
+/// python-docx qn: validate and expand a "prefix:local" tag. docxtplrs uses
+/// prefix-qualified names everywhere (not lxml's "{uri}local" Clark
+/// notation), so this returns the input unchanged after validation.
+#[pyfunction]
+pub fn qn(tag: &str) -> PyResult<String> {
+    let (prefix, local) = tag
+        .split_once(':')
+        .ok_or_else(|| PyValueError::new_err(format!("tag {:?} is not prefix-qualified", tag)))?;
+    if local.is_empty() || !NSMAP.iter().any(|(p, _)| *p == prefix) {
+        return Err(PyValueError::new_err(format!(
+            "unknown namespace prefix in {:?}",
+            tag
+        )));
+    }
+    Ok(tag.to_string())
 }

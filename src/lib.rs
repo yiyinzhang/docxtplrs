@@ -18,6 +18,7 @@ mod inline_image;
 #[cfg(feature = "python")]
 mod jutils;
 pub mod package;
+pub mod partblocks;
 pub mod patch;
 #[cfg(feature = "python")]
 mod pybridge;
@@ -37,7 +38,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 #[pymodule]
 fn docxtplrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.3.2")?;
+    m.add("__version__", "0.3.3")?;
 
     m.add_class::<pyclasses::PyDocxTemplate>()?;
     m.add_class::<pyclasses::PyRichText>()?;
@@ -64,9 +65,12 @@ fn docxtplrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<docmodel::PyCoreProperties>()?;
     m.add_class::<docmodel::PySectionHdrFtr>()?;
     m.add_class::<docmodel::PyStyles>()?;
+    m.add_class::<docmodel::PyLatentStyles>()?;
+    m.add_class::<docmodel::PyLatentStyle>()?;
     m.add_class::<docmodel::PyStyleFont>()?;
     m.add_class::<docmodel_fmt::PyFont>()?;
     m.add_class::<docmodel_fmt::PyColorFormat>()?;
+    m.add_class::<docmodel_fmt::PyRGBColor>()?;
     m.add_class::<docmodel_fmt::PyParagraphFormat>()?;
     m.add_class::<docmodel_fmt::PyTabStops>()?;
     m.add_class::<docmodel_fmt::PyTabStop>()?;
@@ -82,7 +86,15 @@ fn docxtplrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<docmodel::PySettings>()?;
     m.add_class::<doccomments::PyComments>()?;
     m.add_class::<doccomments::PyComment>()?;
+    m.add_function(wrap_pyfunction!(pyxml::oxml_element, m)?)?;
+    m.add_function(wrap_pyfunction!(pyxml::parse_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(pyxml::qn, m)?)?;
     m.add_class::<pyxml::PyXmlElement>()?;
+    m.add_class::<partblocks::py::PyPartParagraph>()?;
+    m.add_class::<partblocks::py::PyPartRun>()?;
+    m.add_class::<partblocks::py::PyPartTable>()?;
+    m.add_class::<partblocks::py::PyPartRow>()?;
+    m.add_class::<partblocks::py::PyPartCell>()?;
     m.add_class::<pyclasses::PyReplacementDict>()?;
     m.add_class::<pyclasses::PyCustomProperties>()?;
 

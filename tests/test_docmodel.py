@@ -177,4 +177,4 @@ def test_inline_shapes_facade(tmp_path):
     shapes = tpl.inline_shapes
     assert len(shapes) == 1
     assert shapes[0].width.emu == 360000
-    assert shapes[0].type == "picture"
+    assert shapes[0].type == 3  # WD_INLINE_SHAPE.PICTURE

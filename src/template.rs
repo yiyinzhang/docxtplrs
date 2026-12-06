@@ -1288,6 +1288,91 @@ pub fn make_env(autoescape: bool, core: &TplCore) -> Environment<'static> {
         Ok(items[(random_u64() as usize) % items.len()].clone())
     });
 
+    // jinja2 filter signatures wider than minijinja's builtins. Optional
+    // arguments are accepted both positionally and as kwargs (minijinja
+    // routes keyword arguments into Kwargs, never onto declared params).
+    env.add_filter(
+        "replace",
+        |value: Value,
+         from: Value,
+         to: Value,
+         count: Option<Value>,
+         kwargs: minijinja::value::Kwargs|
+         -> Result<String, minijinja::Error> {
+            let count = count
+                .or_else(|| kwargs.get::<Value>("count").ok())
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            let s = value.to_string();
+            let from = from.to_string();
+            let to = to.to_string();
+            if count < 0 {
+                Ok(s.replace(&from, &to))
+            } else {
+                Ok(s.replacen(&from, &to, count as usize))
+            }
+        },
+    );
+    env.add_filter(
+        "int",
+        |value: Value,
+         default: Option<Value>,
+         base: Option<Value>,
+         kwargs: minijinja::value::Kwargs|
+         -> Result<Value, minijinja::Error> {
+            let default = default
+                .or_else(|| kwargs.get::<Value>("default").ok())
+                .unwrap_or_else(|| Value::from(0i64));
+            let base = base
+                .or_else(|| kwargs.get::<Value>("base").ok())
+                .and_then(|v| v.as_i64())
+                .unwrap_or(10);
+            if !(0..=36).contains(&base) || base == 1 {
+                return Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "int() base must be 0 or 2..36",
+                ));
+            }
+            Ok(py_int(value, default, base as u32))
+        },
+    );
+    env.add_filter(
+        "float",
+        |value: Value,
+         default: Option<Value>,
+         kwargs: minijinja::value::Kwargs|
+         -> Result<Value, minijinja::Error> {
+            let default = default
+                .or_else(|| kwargs.get::<Value>("default").ok())
+                .unwrap_or_else(|| Value::from(0.0f64));
+            Ok(py_float(value, default))
+        },
+    );
+    env.add_filter(
+        "round",
+        |value: Value,
+         precision: Option<Value>,
+         method: Option<Value>,
+         kwargs: minijinja::value::Kwargs|
+         -> Result<Value, minijinja::Error> {
+            let precision = precision
+                .or_else(|| kwargs.get::<Value>("precision").ok())
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let method = method
+                .or_else(|| kwargs.get::<Value>("method").ok())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "common".to_string());
+            if !matches!(method.as_str(), "common" | "ceil" | "floor") {
+                return Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "method must be common, ceil or floor",
+                ));
+            }
+            py_round(value, precision, &method)
+        },
+    );
+
     // bool/None tests must match our jinja2-faithful wrappers
     env.add_test("true", |value: Value| -> bool {
         if matches!(value.kind(), minijinja::value::ValueKind::Bool) {
@@ -1511,6 +1596,210 @@ fn make_py_loader(
             Ok(Some(source))
         })
     }
+}
+
+fn strip_radix_prefix(r: &str, p: char) -> Option<&str> {
+    r.strip_prefix('0')
+        .and_then(|r| r.strip_prefix(p).or_else(|| r.strip_prefix(p.to_ascii_uppercase())))
+}
+
+/// Python `int(str, base)`: optional sign, base prefixes, single underscores
+/// between digits (and one right after a base prefix).
+fn parse_py_int(s: &str, base: u32) -> Option<i128> {
+    let t = s.trim();
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1i128, r),
+        None => (1i128, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let mut b = base;
+    let mut digits = rest;
+    let mut prefixed = false;
+    if base == 0 {
+        if let Some(r) = strip_radix_prefix(rest, 'x') {
+            b = 16;
+            digits = r;
+            prefixed = true;
+        } else if let Some(r) = strip_radix_prefix(rest, 'o') {
+            b = 8;
+            digits = r;
+            prefixed = true;
+        } else if let Some(r) = strip_radix_prefix(rest, 'b') {
+            b = 2;
+            digits = r;
+            prefixed = true;
+        } else {
+            b = 10;
+            // Python int(s, 0) rejects decimal literals with leading zeros
+            // unless every digit is zero.
+            if rest.len() > 1 && rest.starts_with('0') && rest.chars().any(|c| c != '0' && c != '_') {
+                return None;
+            }
+        }
+    } else {
+        let p = match base {
+            16 => Some('x'),
+            8 => Some('o'),
+            2 => Some('b'),
+            _ => None,
+        };
+        if let Some(p) = p {
+            if let Some(r) = strip_radix_prefix(rest, p) {
+                digits = r;
+                prefixed = true;
+            }
+        }
+    }
+    let mut cleaned = String::with_capacity(digits.len());
+    let mut prev_digit = false;
+    let chars: Vec<char> = digits.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            let next_ok = chars.get(i + 1).map(|n| n.is_digit(b)).unwrap_or(false);
+            let prev_ok = prev_digit || (prefixed && i == 0);
+            if !prev_ok || !next_ok {
+                return None;
+            }
+            prev_digit = false;
+            continue;
+        }
+        if !c.is_digit(b) {
+            return None;
+        }
+        cleaned.push(c);
+        prev_digit = true;
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    i128::from_str_radix(&cleaned, b).ok().map(|v| sign * v)
+}
+
+/// Python `float(str)`: trims whitespace, allows underscores only between
+/// two ASCII digits, accepts inf/nan spellings via Rust's parser.
+fn parse_py_float(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let mut cleaned = String::with_capacity(t.len());
+    let chars: Vec<char> = t.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            let prev_ok = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_ok = chars.get(i + 1).map(|n| n.is_ascii_digit()).unwrap_or(false);
+            if !prev_ok || !next_ok {
+                return None;
+            }
+            continue;
+        }
+        cleaned.push(c);
+    }
+    cleaned.parse::<f64>().ok()
+}
+
+/// jinja2 `int` filter: `int(value, base)` for strings, `int(value)` for
+/// everything else; on failure `int(float(value))`, then `default`.
+fn py_int(value: Value, default: Value, base: u32) -> Value {
+    let truncated = |v: f64| -> Option<Value> {
+        if v.is_finite() {
+            Some(Value::from(v.trunc() as i128))
+        } else {
+            None
+        }
+    };
+    if let Some(s) = value.as_str() {
+        if let Some(v) = parse_py_int(s, base) {
+            return Value::from(v);
+        }
+        if let Some(v) = parse_py_float(s).and_then(truncated) {
+            return v;
+        }
+        return default;
+    }
+    match value.kind() {
+        minijinja::value::ValueKind::Bool => Value::from(value.is_true() as i64),
+        _ if value.is_integer() => value.clone(),
+        minijinja::value::ValueKind::Number => f64::try_from(value.clone())
+            .ok()
+            .and_then(truncated)
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// jinja2 `float` filter: `float(value)` with `default` on failure.
+fn py_float(value: Value, default: Value) -> Value {
+    if let Some(s) = value.as_str() {
+        return match parse_py_float(s) {
+            Some(v) => Value::from(v),
+            None => default,
+        };
+    }
+    match value.kind() {
+        minijinja::value::ValueKind::Bool => Value::from(if value.is_true() { 1.0 } else { 0.0 }),
+        minijinja::value::ValueKind::Number => f64::try_from(value.clone())
+            .map(Value::from)
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// jinja2 `round` filter. `common` is Python's round-half-to-even on the
+/// exact binary value, reproduced via Rust's float Display formatting.
+fn py_round(value: Value, precision: i64, method: &str) -> Result<Value, minijinja::Error> {
+    if value.is_integer() && method == "common" {
+        return Ok(value);
+    }
+    if value.kind() == minijinja::value::ValueKind::Bool && method == "common" {
+        return Ok(Value::from(value.is_true() as i64));
+    }
+    let v = match value.kind() {
+        minijinja::value::ValueKind::Bool => {
+            if value.is_true() {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        minijinja::value::ValueKind::Number => f64::try_from(value.clone()).map_err(|_| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "round: value out of float range",
+            )
+        })?,
+        _ => {
+            return Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("round: cannot round {}", value.kind()),
+            ))
+        }
+    };
+    if !v.is_finite() {
+        return Ok(Value::from(v));
+    }
+    let out = match method {
+        "common" => {
+            if (0..=400).contains(&precision) {
+                format!("{:.*}", precision as usize, v)
+                    .parse::<f64>()
+                    .unwrap_or(v)
+            } else if precision > 400 {
+                v
+            } else {
+                let scale = 10f64.powi(-precision.min(i32::MAX as i64) as i32);
+                if !scale.is_finite() {
+                    0.0f64.copysign(v)
+                } else {
+                    let scaled = v / scale;
+                    format!("{:.0}", scaled).parse::<f64>().unwrap_or(scaled) * scale
+                }
+            }
+        }
+        m => {
+            let factor = 10f64.powi(precision.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+            let scaled = v * factor;
+            let rounded = if m == "ceil" { scaled.ceil() } else { scaled.floor() };
+            rounded / factor
+        }
+    };
+    Ok(Value::from(out))
 }
 
 fn wordwrap(s: &str, width: usize, break_long: bool, wrapstring: &str) -> String {
@@ -3348,6 +3637,34 @@ pub fn fix_docpr_cnvpr_ids(
 /// / fix_tables_only. `do_tables` gates the w:tbl grid pass (the standalone
 /// id-renumber entry points never reach the DOM walk), `docx_ids_index` /
 /// `cnvpr_next` gate the wp:docPr / pic:cNvPr renumbering passes.
+/// True when the xml contains an expanded empty element (`<w:p></w:p>`),
+/// which lxml collapses to a self-closing tag on serialization. Linear scan,
+/// no backtracking.
+fn has_expanded_empty_tags(xml: &str) -> bool {
+    let b = xml.as_bytes();
+    let mut pos = 0;
+    while let Some(off) = memchr::memmem::find(&b[pos..], b"></") {
+        let gt = pos + off; // byte index of '>' in "></"
+        pos = gt + 2;
+        // candidate opening tag: nearest '<' before '>'
+        let Some(lt) = xml[..gt].rfind('<') else { continue };
+        let raw = &xml[lt + 1..gt];
+        if raw.is_empty() || raw.starts_with(['/', '!', '?']) || raw.ends_with('/') {
+            continue;
+        }
+        let name = raw.split(char::is_whitespace).next().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        // closing tag right after must be exactly `</name>`
+        let rest = &xml[gt + 3..];
+        if rest.starts_with(name) && rest[name.len()..].starts_with('>') {
+            return true;
+        }
+    }
+    false
+}
+
 fn fix_impl(
     xml: &str,
     do_tables: bool,
@@ -3375,8 +3692,10 @@ fn fix_impl(
     }
     // pure-table case (no docPr/cNvPr work): a read-only string scan decides
     // whether any table grid actually needs fixing — the common case after
-    // rendering is "no", which skips the full DOM parse+walk entirely
-    if !has_docpr && cnvpr_next.is_none() && tables_fix_scan(xml) == TblScan::NoFix {
+    // rendering is "no", which skips the full DOM parse+walk entirely.
+    // Expanded empty tags still need the serialize round-trip (lxml
+    // normalization collapses them to self-closing tags).
+    if !has_docpr && cnvpr_next.is_none() && tables_fix_scan(xml) == TblScan::NoFix && !has_expanded_empty_tags(xml) {
         return Ok(xml.to_string());
     }
     // If the rendered xml is not well-formed (e.g. unescaped values without
@@ -3398,9 +3717,10 @@ fn fix_impl(
             let docpr_idx = if has_docpr { docx_ids_index } else { None };
             let cnvpr_idx = if has_cnvpr { cnvpr_next } else { None };
             let changed = fix_elem_fused(&mut doc.root, docpr_idx, cnvpr_idx);
-            if !changed {
-                // grid widths and ids were already consistent: skip the
-                // whole serialize (the expensive half of this pass)
+            if !changed && !has_expanded_empty_tags(xml) {
+                // grid widths and ids were already consistent and there is
+                // no empty-tag normalization to do: skip the whole
+                // serialize (the expensive half of this pass)
                 return Ok(xml.to_string());
             }
             // round-trip output stays close to the input size (fixes are local)
@@ -4186,6 +4506,30 @@ fn find_attr<'a>(attrs: &'a str, name: &str) -> AttrRes<'a> {
             TblScan::NeedsFix
         );
     }
+
+    #[test]
+    fn expanded_empty_tag_detection() {
+        assert!(has_expanded_empty_tags("<w:p></w:p>"));
+        assert!(has_expanded_empty_tags("<w:tc><w:p></w:p></w:tc>"));
+        assert!(has_expanded_empty_tags("<w:tc w:x=\"1\"></w:tc>"));
+        assert!(!has_expanded_empty_tags("<w:p/>"));
+        assert!(!has_expanded_empty_tags("<w:p><w:r><w:t>x</w:t></w:r></w:p>"));
+        assert!(!has_expanded_empty_tags("<w:p>text</w:p>"));
+        assert!(!has_expanded_empty_tags("<!-- c --><w:p/>"));
+    }
+
+    #[test]
+    fn fix_tables_collapses_expanded_empty_tags() {
+        // a consistent grid needs no fix, but the serialize round-trip is
+        // still required to collapse expanded empty tags (lxml parity)
+        let xml = "<w:document><w:body><w:tbl><w:tblGrid><w:gridCol w:w=\"1\"/></w:tblGrid><w:tr><w:tc><w:p></w:p></w:tc></w:tr></w:tbl></w:body></w:document>";
+        let out = fix_tables_only(xml).unwrap();
+        assert!(out.contains("<w:p/>"), "expanded empty tag not collapsed: {}", out);
+        assert!(!out.contains("<w:p></w:p>"));
+        // without expanded empty tags the original string is returned as-is
+        let xml2 = "<w:document><w:body><w:tbl><w:tblGrid><w:gridCol w:w=\"1\"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>";
+        assert_eq!(fix_tables_only(xml2).unwrap(), xml2);
+    }
 }
 
 #[cfg(test)]
@@ -4393,5 +4737,85 @@ mod rust_loader_tests {
         // clearing when nothing is set is a no-op
         core.clear_rust_template_loader();
         assert_eq!(core.env_gen, gen0 + 2);
+    }
+}
+
+
+#[cfg(test)]
+mod jinja_filter_parity_tests {
+    use super::*;
+
+    fn render(src: &str) -> Result<String, minijinja::Error> {
+        let core = TplCore::default();
+        let env = make_env(false, &core);
+        env.template_from_str(src).and_then(|t| t.render(()))
+    }
+
+    #[test]
+    fn replace_count_positional_and_kwarg() {
+        assert_eq!(render("{{ 'aaa'|replace('a','b') }}").unwrap(), "bbb");
+        assert_eq!(render("{{ 'aaa'|replace('a','b',2) }}").unwrap(), "bba");
+        assert_eq!(render("{{ 'aaa'|replace('a','b',count=2) }}").unwrap(), "bba");
+        assert_eq!(render("{{ 'aaa'|replace('a','b',0) }}").unwrap(), "aaa");
+        assert_eq!(render("{{ 'ab'|replace('','-') }}").unwrap(), "-a-b-");
+        assert_eq!(render("{{ 'aaaaargh'|replace('a', \"d'oh, \", 2) }}").unwrap(), "d'oh, d'oh, aaargh");
+    }
+
+    #[test]
+    fn int_default_base_and_fallback() {
+        assert_eq!(render("{{ '42'|int }}").unwrap(), "42");
+        assert_eq!(render("{{ '42.23'|int }}").unwrap(), "42");
+        assert_eq!(render("{{ 'x'|int }}").unwrap(), "0");
+        assert_eq!(render("{{ 'x'|int(7) }}").unwrap(), "7");
+        assert_eq!(render("{{ 'x'|int(default=9) }}").unwrap(), "9");
+        assert_eq!(render("{{ 'ff'|int(0,16) }}").unwrap(), "255");
+        assert_eq!(render("{{ '0xff'|int(0,16) }}").unwrap(), "255");
+        assert_eq!(render("{{ 'ff'|int(base=16) }}").unwrap(), "255");
+        assert_eq!(render("{{ '0b101'|int(0,2) }}").unwrap(), "5");
+        assert_eq!(render("{{ '0o17'|int(0,8) }}").unwrap(), "15");
+        assert_eq!(render("{{ '0x10'|int(0,0) }}").unwrap(), "16");
+        assert_eq!(render("{{ '1_000'|int }}").unwrap(), "1000");
+        assert_eq!(render("{{ '-0x10'|int(0,16) }}").unwrap(), "-16");
+        assert_eq!(render("{{ ' 42 '|int }}").unwrap(), "42");
+        assert_eq!(render("{{ '1e3'|int }}").unwrap(), "1000");
+        // int("010", 0) fails, then int(float("010")) = 10 (jinja2 quirk)
+        assert_eq!(render("{{ '010'|int(0,0) }}").unwrap(), "10");
+        assert_eq!(render("{{ 'nan'|int(5) }}").unwrap(), "5");
+        assert_eq!(render("{{ 42.99|int }}").unwrap(), "42");
+        assert_eq!(render("{{ -42.99|int }}").unwrap(), "-42");
+        assert_eq!(render("{{ true|int }}").unwrap(), "1");
+        assert_eq!(render("{{ none|int }}").unwrap(), "0");
+        assert_eq!(render("{{ [1]|int(3) }}").unwrap(), "3");
+    }
+
+    #[test]
+    fn float_default_and_fallback() {
+        assert_eq!(render("{{ '2.5'|float }}").unwrap(), "2.5");
+        assert_eq!(render("{{ 'x'|float }}").unwrap(), "0.0");
+        assert_eq!(render("{{ 'x'|float(9) }}").unwrap(), "9");
+        assert_eq!(render("{{ 'x'|float(default=9.5) }}").unwrap(), "9.5");
+        assert_eq!(render("{{ '1_000.5'|float }}").unwrap(), "1000.5");
+        assert_eq!(render("{{ true|float }}").unwrap(), "1.0");
+        assert_eq!(render("{{ 42|float }}").unwrap(), "42.0");
+        assert_eq!(render("{{ none|float(1.5) }}").unwrap(), "1.5");
+    }
+
+    #[test]
+    fn round_methods_and_half_even() {
+        assert_eq!(render("{{ 42.55|round }}").unwrap(), "43.0");
+        // Python's round is half-to-even: 2.5 -> 2.0, 3.5 -> 4.0
+        assert_eq!(render("{{ 2.5|round }}").unwrap(), "2.0");
+        assert_eq!(render("{{ 0.5|round }}").unwrap(), "0.0");
+        assert_eq!(render("{{ 1.5|round }}").unwrap(), "2.0");
+        assert_eq!(render("{{ 3.5|round }}").unwrap(), "4.0");
+        assert_eq!(render("{{ 2.675|round(2) }}").unwrap(), "2.67");
+        assert_eq!(render("{{ 42.55|round(1,'floor') }}").unwrap(), "42.5");
+        assert_eq!(render("{{ 42.51|round(0,'ceil') }}").unwrap(), "43.0");
+        assert_eq!(render("{{ 42.55|round(precision=1,method='floor') }}").unwrap(), "42.5");
+        assert_eq!(render("{{ 1234.5|round(-2) }}").unwrap(), "1200.0");
+        assert_eq!(render("{{ 42|round }}").unwrap(), "42");
+        assert_eq!(render("{{ 42|round(0,'ceil') }}").unwrap(), "42.0");
+        assert_eq!(render("{{ true|round }}").unwrap(), "1");
+        assert!(render("{{ 1.0|round(0,'bad') }}").is_err());
     }
 }

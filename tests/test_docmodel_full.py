@@ -126,7 +126,7 @@ def test_style_font_full_matrix():
     f.name = "Consolas"
     assert f.bold is True and f.italic is True
     assert f.strike is True and f.small_caps is True and f.all_caps is True
-    assert f.color.rgb == "123456"  # getter strips the leading '#'
+    assert str(f.color.rgb) == "123456"  # getter strips the leading '#'
     assert f.size.emu == Pt(11).emu
     assert f.name == "Consolas"
     tpl.render({})
@@ -262,7 +262,7 @@ def test_inline_shapes_lists_picture():
     shapes = tpl.inline_shapes
     assert len(shapes) == 1
     assert shapes[0].width.emu > 0 and shapes[0].height.emu > 0
-    assert shapes[0].type == "picture"
+    assert shapes[0].type == 3  # WD_INLINE_SHAPE.PICTURE
 
 
 def _png():

@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/docxtplrs.svg)](https://crates.io/crates/docxtplrs)
 [![docs.rs](https://docs.rs/docxtplrs/badge.svg)](https://docs.rs/docxtplrs)
 [![license](https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg)](https://github.com/yiyinzhang/docxtplrs)
-[![tests](https://img.shields.io/badge/tests-558%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
+[![tests](https://img.shields.io/badge/tests-581%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![coverage](https://img.shields.io/badge/coverage-86%25-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![crosscheck](https://img.shields.io/badge/crosscheck-ALL%20MATCH-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 
@@ -22,7 +22,7 @@ docx 的 zip/XML 处理、模板预处理、表格修复、关系管理、文档
 
 > ⚠️ Vibecoding project / AI 结对编写项目：written by an AI (Kimi Code) with the user,
 > without line-by-line human review / 未经人工逐行审查。Verified by the official docxtpl
-> test suite (32 real-world templates) + 558 in-house tests / 已通过官方套件与 558 个自建测试，
+> test suite (32 real-world templates) + 581 in-house tests / 已通过官方套件与 581 个自建测试，
 > but evaluate before production use / 生产使用前请自行评估。
 
 ## Quick start / 快速开始
@@ -83,7 +83,7 @@ tpl.save("out.docx")
   (`{{ var }}`, `{%tr %}`/`{%tc %}`/`{%p %}`, `RichText`, `InlineImage`,
   `Subdoc`, ...) mirror docxtpl; migrating is usually just changing the import.
   Verified against the official docxtpl test suite (32 real-world templates),
-  558 in-house tests, plus automated output cross-checking against docxtpl
+  581 in-house tests, plus automated output cross-checking against docxtpl
   itself (`tests/crosscheck.py`).
 - **One engine, two languages** — the same renderer is available as a native
   Rust crate, so Rust services/CLIs can render docx templates with no Python
@@ -235,7 +235,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.2", default-features = false }  # pure Rust: no PyO3/libpython
+docxtplrs = { version = "0.3.3", default-features = false }  # pure Rust: no PyO3/libpython
 minijinja = "2"
 ```
 
@@ -431,7 +431,17 @@ tpl.save("out.docx")                         # or io.BytesIO()
 - Raw-XML escape hatch: `settings/document/styles.element` return a live
   `XmlElement` proxy (`tag/text/attrib/get/set/remove_attr/find/findall/
   children/append/insert/remove/xml`), covering python-docx's `.element` use
-  cases (e.g. `settings.element` for `w:zoom`)
+  cases (e.g. `settings.element` for `w:zoom`), plus detached elements from
+  `OxmlElement(tag)` / `parse_xml(xml)` and prefix validation via `qn(tag)`
+- More python-docx parity: `RGBColor` (tuple semantics), `ColorFormat.rgb`
+  returning `RGBColor`, `ColorFormat.theme_color`/`type`, `Hyperlink.url`/
+  `runs` (live run proxies inside `w:hyperlink`), writable
+  `InlineShape.width`/`height` and `type` as a WD_INLINE_SHAPE int,
+  `Styles.default()`/`get_by_id()`/`get_style_id()`/`latent_styles`,
+  `Comments.get(comment_id)`, full block containers for headers/footers and
+  comments (`paragraphs`/`tables`/`add_paragraph(style=)`/`add_table`/
+  `iter_inner_content`, with run/font access), and the `docxtplrs.enums`
+  module of python-docx-style int constants
 - `Table.style`, `Cell.merge()` (gridSpan/vMerge, python-docx semantics),
   `Section.even_page_header/footer`, `Section.first_page_header/footer`
 - docxtpl helpers: `HEADER_URI`/`FOOTER_URI`, `get_file_crc()` (path/bytes/
@@ -555,7 +565,10 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
   `{:.2f}`, `{:#x}`, `{:.1%}`)
 - **printf operator**: `'%s-%d' % (a, 2)`
 - **extra filters**: `filesizeformat`, `wordcount`, `center`, `forceescape`,
-  `truncate`, `xmlattr`, `wordwrap`, `urlize`, `random`, `striptags`
+  `truncate`, `xmlattr`, `wordwrap`, `urlize`, `random`, `striptags`,
+  plus jinja2-signature overrides of the builtins: `replace` (with `count`),
+  `int` (`default`/`base`, with Python's parsing and fallback), `float`
+  (`default`), `round` (`method`, half-to-even like Python)
 - **tests**: `true/false/boolean/none/callable/mapping/sequence` (Python-faithful),
   `eq_true/eq_false` (exact `== True`/`== False` semantics)
 - **jinja2 default globals**: `cycler` (`.next()`/`.current`/`.reset()`),
@@ -568,7 +581,7 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
 #### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 558 unit tests
+.venv/bin/python -m pytest tests/ -q          # 581 unit tests
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # needs crosscheck group
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -601,6 +614,7 @@ with `llvm-cov`.
   real_doc = docx.Document(io.BytesIO(tpl.get_docx_bytes()))
   ```
 
+
 **Behavioral differences (equal or better outcomes)**
 
 - Malformed-XML recovery: non-namespace `<` is escaped into text (producing
@@ -623,6 +637,16 @@ with `llvm-cov`.
   behavior); jinja2's default `DebugUndefined` instead echoes the variable
   name (`{{ foo }}` prints `foo`). A `jinja_env` with `StrictUndefined` or
   `ChainableUndefined` is honored when passed to `render()`.
+
+- Header/footer `paragraphs` now returns paragraph objects (previously
+  strings); `ColorFormat.rgb` returns an `RGBColor` (previously a hex
+  string); `InlineShape.type` is a WD_INLINE_SHAPE int (previously a
+  string). All match python-docx.
+- The `round` filter now follows Python's round-half-to-even exactly
+  (`2.5|round` -> `2.0`, previously `3.0`).
+- Expanded empty tags produced by patches (e.g. `{% colspan %}`/`{% cellbg %}`)
+  are collapsed to self-closing tags during `fix_tables` (lxml serialization
+  normalization); fast paths skip serialization only when no such tags exist.
 
 **Not supported**
 
@@ -650,7 +674,7 @@ with `llvm-cov`.
   复现——引用数字前请用你自己的模板复测；引擎内部优化见[性能](#性能)。
 - **无缝替代**：Python API 与模板语法（`{{ var }}`、`{%tr %}`/`{%tc %}`/`{%p %}`、
   `RichText`、`InlineImage`、`Subdoc` 等）与 docxtpl 几乎完全一致，迁移通常只需改一行 import。
-  已通过 docxtpl 官方测试套件（32 个真实模板）、558 个自建测试，并有与 docxtpl 输出自动
+  已通过 docxtpl 官方测试套件（32 个真实模板）、581 个自建测试，并有与 docxtpl 输出自动
   交叉比对的工具（`tests/crosscheck.py`）。
 - **一个引擎，两种语言**：同一渲染器同时提供原生 Rust crate，Rust 服务/CLI 可以完全不
   经过 Python 渲染 docx 模板。
@@ -760,7 +784,7 @@ debug 构建 + CPython 3.13 实测（除特别注明外），release 构建会�
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.2", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
+docxtplrs = { version = "0.3.3", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
 minijinja = "2"
 ```
 
@@ -953,7 +977,15 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
 - 原始 XML 逃生口：`settings/document/styles.element` 返回实时的 `XmlElement`
   代理（`tag/text/attrib/get/set/remove_attr/find/findall/children/append/
   insert/remove/xml`），覆盖 python-docx `.element` 的常见用法（如用
-  `settings.element` 设置 `w:zoom`）
+  `settings.element` 设置 `w:zoom`）；另有 `OxmlElement(tag)`/`parse_xml(xml)`
+  构造的游离元素与 `qn(tag)` 前缀校验
+- 更多 python-docx 对齐：`RGBColor`（元组语义）、`ColorFormat.rgb` 返回
+  `RGBColor`、`ColorFormat.theme_color`/`type`、`Hyperlink.url`/`runs`
+  （w:hyperlink 内嵌 run 的实时代理）、可写的 `InlineShape.width`/`height`
+  与 int 型 `type`、`Styles.default()`/`get_by_id()`/`get_style_id()`/
+  `latent_styles`、`Comments.get(comment_id)`、页眉页脚与批注的完整块容器
+  （`paragraphs`/`tables`/`add_paragraph(style=)`/`add_table`/
+  `iter_inner_content`，含 run/font 访问）、`docxtplrs.enums` int 常量模块
 - `Table.style`、`Cell.merge()`（gridSpan/vMerge，python-docx 语义）、
   `Section.even_page_header/footer`、`Section.first_page_header/footer`
 - docxtpl 辅助 API：`HEADER_URI`/`FOOTER_URI`、`get_file_crc()`（路径/bytes/
@@ -1065,7 +1097,10 @@ tpl.render(context, jinja_env=env)
   `{:#x}`、`{:.1%}`）
 - **printf 运算符**：`'%s-%d' % (a, 2)`
 - **增补过滤器**：`filesizeformat`、`wordcount`、`center`、`forceescape`、
-  `truncate`、`xmlattr`、`wordwrap`、`urlize`、`random`、`striptags`
+  `truncate`、`xmlattr`、`wordwrap`、`urlize`、`random`、`striptags`；
+  并覆盖内建过滤器以对齐 jinja2 签名：`replace`（支持 `count`）、`int`
+  （支持 `default`/`base`，解析与回退行为同 Python）、`float`（支持
+  `default`）、`round`（支持 `method`，舍入为 half-even）
 - **增补测试**：`true/false/boolean/none/callable/mapping/sequence`（Python 语义）、
   `eq_true/eq_false`（精确的 `== True`/`== False` 语义）
 - **jinja2 默认全局函数**：`cycler`（`.next()`/`.current`/`.reset()`）、
@@ -1077,7 +1112,7 @@ tpl.render(context, jinja_env=env)
 #### 测试
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 558 个单元测试
+.venv/bin/python -m pytest tests/ -q          # 581 个单元测试
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # 需要 crosscheck 依赖组
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -1105,6 +1140,7 @@ tpl.render(context, jinja_env=env)
   real_doc = docx.Document(io.BytesIO(tpl.get_docx_bytes()))
   ```
 
+
 **行为差异（结果相当或更好）**
 
 - 非法 XML 容错：非命名空间的 `<` 会被转义为文本（产出 schema 合法的文档），而 lxml
@@ -1122,6 +1158,15 @@ tpl.render(context, jinja_env=env)
   `DebugUndefined` 会回显变量名（`{{ foo }}` 打印出 `foo`）。给 `render()`
   传带 `StrictUndefined`/`ChainableUndefined` 的 `jinja_env` 会被遵守。
 
+- 页眉/页脚 `paragraphs` 现在返回段落对象（此前为字符串）；`ColorFormat.rgb`
+  返回 `RGBColor`（此前为十六进制字符串）；`InlineShape.type` 为
+  WD_INLINE_SHAPE int（此前为字符串）。均与 python-docx 一致。
+- `round` 过滤器现在严格遵循 Python 的 half-even 舍入（`2.5|round` ->
+  `2.0`，此前为 `3.0`）。
+- 补丁产生的展开空标签（如 `{% colspan %}`/`{% cellbg %}`）在 `fix_tables`
+  中塌缩为自闭合标签（lxml 序列化归一化）；快速路径仅在不存在此类标签时
+  才跳过序列化。
+
 **不支持**
 
 - 通过 `jinja_env` 自定义 jinja 界定符（docxtpl 本身也不支持）。
@@ -1135,7 +1180,7 @@ tpl.render(context, jinja_env=env)
 ```
 src/            Rust sources (17 modules, see AGENTS.md)   Rust 源码
 python/         Python package shell (__init__ + __main__ CLI)
-tests/          558 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
+tests/          581 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
 examples/       render.rs (Rust API), patch_dbg.rs (large-doc debugging), bench.rs (stage timings)
 AGENTS.md       Notes for AI coding assistants              给 AI 助手的项目说明
 ```
