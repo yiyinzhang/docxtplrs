@@ -7,7 +7,7 @@
 //! untouched.
 
 use crate::package::{Package, Rels};
-use crate::template::DOCUMENT_PART;
+use crate::template::{TplCore, DOCUMENT_PART};
 use crate::xmldom::{Document, Element, Node};
 
 const CUSTOM_PROPS_PART: &str = "docProps/custom.xml";
@@ -249,6 +249,156 @@ fn prop_value<'a>(props: &'a [(String, String)], name: &str) -> Option<&'a str> 
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// Refresh the cached result of DOCPROPERTY fields naming `name` in the body
+/// and header/footer parts, keeping the field machinery intact (Word can
+/// still update it later). Called after `set_property` so direct-to-PDF
+/// pipelines see the new value without a manual field update.
+pub fn refresh_property_field_values(core: &mut TplCore, name: &str) -> Result<(), String> {
+    let Some(value) = (|| {
+        let pkg = core.package.as_ref()?;
+        let xml = pkg.get_string(CUSTOM_PROPS_PART)?;
+        prop_value(&custom_properties(&xml), name).map(|s| s.to_string())
+    })() else {
+        return Ok(());
+    };
+    let mut parts: Vec<String> = vec![DOCUMENT_PART.to_string()];
+    if let Some(pkg) = core.package.as_ref() {
+        for e in &pkg.entries {
+            if (e.name.starts_with("word/header") || e.name.starts_with("word/footer"))
+                && e.name.ends_with(".xml")
+            {
+                parts.push(e.name.clone());
+            }
+        }
+    }
+    for part in parts {
+        if core
+            .package
+            .as_ref()
+            .and_then(|p| p.get_string(&part))
+            .is_none()
+        {
+            continue;
+        }
+        let changed = {
+            let dom = core.part_dom(&part)?;
+            let mut changed = false;
+            refresh_in_element(&mut dom.root, name, &value, &mut changed);
+            changed
+        };
+        if changed {
+            core.mark_part_dirty(&part);
+        }
+    }
+    Ok(())
+}
+
+fn refresh_in_element(el: &mut Element, name: &str, value: &str, changed: &mut bool) {
+    // simple fields: keep w:fldSimple, only refresh the cached run text
+    for i in 0..el.children.len() {
+        let is_match = match &el.children[i] {
+            Node::Elem(e) if e.name == "w:fldSimple" => e
+                .get_attr("w:instr")
+                .filter(|instr| instr.contains("DOCPROPERTY"))
+                .and_then(docproperty_name)
+                .map(|n| n.eq_ignore_ascii_case(name)),
+            _ => None,
+        };
+        if is_match == Some(true) {
+            if let Node::Elem(fld) = &mut el.children[i] {
+                let has_run = fld
+                    .children
+                    .iter()
+                    .any(|c| matches!(c, Node::Elem(e) if e.name == "w:r"));
+                if !has_run {
+                    fld.children.insert(0, Node::Elem(Element::new("w:r")));
+                }
+                for c in fld.children.iter_mut() {
+                    if let Node::Elem(r) = c {
+                        if r.name == "w:r" {
+                            set_run_text(r, value);
+                            *changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refresh_complex_fields(el, name, value, changed);
+    for c in el.children.iter_mut() {
+        if let Node::Elem(e) = c {
+            refresh_in_element(e, name, value, changed);
+        }
+    }
+}
+
+/// Complex fields (begin/instr/separate/value/end): refresh only the value
+/// runs between separate and end, keeping the field structure.
+fn refresh_complex_fields(el: &mut Element, name: &str, value: &str, changed: &mut bool) {
+    let mut scan_from = 0usize;
+    while scan_from < el.children.len() {
+        let mut begin = None;
+        for i in scan_from..el.children.len() {
+            if let Node::Elem(r) = &el.children[i] {
+                if r.name == "w:r" && run_fld_char_type(r).as_deref() == Some("begin") {
+                    begin = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(b) = begin else { break };
+        let mut instr = String::new();
+        let mut separate = None;
+        let mut end = None;
+        let mut j = b + 1;
+        while j < el.children.len() {
+            if let Node::Elem(r) = &el.children[j] {
+                if r.name == "w:r" {
+                    match run_fld_char_type(r).as_deref() {
+                        Some("end") => {
+                            end = Some(j);
+                            break;
+                        }
+                        Some("separate") if separate.is_none() => separate = Some(j),
+                        Some("begin") => break,
+                        _ => {}
+                    }
+                    if separate.is_none() {
+                        instr.push_str(&run_instr_text(r));
+                    }
+                }
+            }
+            j += 1;
+        }
+        let Some(e) = end else { break };
+        let matches_field = docproperty_name(&instr)
+            .map(|n| n.eq_ignore_ascii_case(name))
+            .unwrap_or(false);
+        if matches_field {
+            if let Some(s) = separate {
+                let mut first = true;
+                for k in (s + 1)..e {
+                    if let Node::Elem(r) = &mut el.children[k] {
+                        if r.name == "w:r" {
+                            if first {
+                                set_run_text(r, value);
+                                first = false;
+                            } else {
+                                // drop any stale remainder of the old value
+                                r.children
+                                    .retain(|c| !matches!(c, Node::Elem(e) if e.name == "w:t"));
+                            }
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        scan_from = e + 1;
+    }
 }
 
 /// Parse the property name out of a DOCPROPERTY instruction

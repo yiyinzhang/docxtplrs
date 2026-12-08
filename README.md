@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/docxtplrs.svg)](https://crates.io/crates/docxtplrs)
 [![docs.rs](https://docs.rs/docxtplrs/badge.svg)](https://docs.rs/docxtplrs)
 [![license](https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg)](https://github.com/yiyinzhang/docxtplrs)
-[![tests](https://img.shields.io/badge/tests-581%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
+[![tests](https://img.shields.io/badge/tests-593%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![coverage](https://img.shields.io/badge/coverage-86%25-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![crosscheck](https://img.shields.io/badge/crosscheck-ALL%20MATCH-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 
@@ -22,7 +22,7 @@ docx 的 zip/XML 处理、模板预处理、表格修复、关系管理、文档
 
 > ⚠️ Vibecoding project / AI 结对编写项目：written by an AI (Kimi Code) with the user,
 > without line-by-line human review / 未经人工逐行审查。Verified by the official docxtpl
-> test suite (32 real-world templates) + 581 in-house tests / 已通过官方套件与 581 个自建测试，
+> test suite (32 real-world templates) + 593 in-house tests / 已通过官方套件与 593 个自建测试，
 > but evaluate before production use / 生产使用前请自行评估。
 
 ## Quick start / 快速开始
@@ -83,7 +83,7 @@ tpl.save("out.docx")
   (`{{ var }}`, `{%tr %}`/`{%tc %}`/`{%p %}`, `RichText`, `InlineImage`,
   `Subdoc`, ...) mirror docxtpl; migrating is usually just changing the import.
   Verified against the official docxtpl test suite (32 real-world templates),
-  581 in-house tests, plus automated output cross-checking against docxtpl
+  593 in-house tests, plus automated output cross-checking against docxtpl
   itself (`tests/crosscheck.py`).
 - **One engine, two languages** — the same renderer is available as a native
   Rust crate, so Rust services/CLIs can render docx templates with no Python
@@ -235,7 +235,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.3", default-features = false }  # pure Rust: no PyO3/libpython
+docxtplrs = { version = "0.3.4", default-features = false }  # pure Rust: no PyO3/libpython
 minijinja = "2"
 ```
 
@@ -329,8 +329,12 @@ uv add /path/to/docxtplrs/target/wheels/docxtplrs-0.2.4-cp313-cp313-manylinux_2_
 uv add --editable /path/to/docxtplrs
 ```
 
-The wheel is a native `cp313` build. For other Python versions either build under that
-version, or set pyo3 to `abi3-py312` in `Cargo.toml` for a single portable wheel.
+The wheel is a native `cp313` build. For a single portable wheel for all
+CPython >= 3.10, build with the `abi3` feature (`pyo3/abi3-py310`). The GitHub
+Actions workflow in `.github/workflows/wheels.yml` builds and publishes abi3
+wheels for Linux (x86_64/aarch64), macOS (x86_64/arm64) and Windows on version
+tags. The package also ships `docxtplrs.pyi` type stubs and `py.typed` for IDE
+completion and static type checking.
 
 #### Building the wheel yourself
 
@@ -345,10 +349,11 @@ env -u CONDA_PREFIX uv run maturin build --release
 Variants:
 
 ```bash
-# portable abi3 wheel (one file for all CPython >= 3.12):
+# portable abi3 wheel (one file for all CPython >= 3.10):
 #   1. in Cargo.toml set  pyo3 = { version = "0.29", features = ["abi3-py312"] }
 #   2. build
-uv run maturin build --release        # -> docxtplrs-...-cp312-abi3-....whl
+uv run maturin build --release --features extension-module,abi3
+#   -> docxtplrs-...-cp310-abi3-....whl
 
 # wheel for a specific Python version: point maturin at that interpreter
 uv run maturin build --release -i python3.12
@@ -432,7 +437,10 @@ tpl.save("out.docx")                         # or io.BytesIO()
   `XmlElement` proxy (`tag/text/attrib/get/set/remove_attr/find/findall/
   children/append/insert/remove/xml`), covering python-docx's `.element` use
   cases (e.g. `settings.element` for `w:zoom`), plus detached elements from
-  `OxmlElement(tag)` / `parse_xml(xml)` and prefix validation via `qn(tag)`
+  `OxmlElement(tag)` / `parse_xml(xml)` and prefix validation via `qn(tag)`;
+  navigation via `getparent()`/`addnext()`/`addprevious()`/`nsmap` and a basic
+  XPath subset (descendant/child paths, `*`, `[@attr]`/`[@attr='v']`/`[n]`
+  predicates, positional predicates per parent)
 - More python-docx parity: `RGBColor` (tuple semantics), `ColorFormat.rgb`
   returning `RGBColor`, `ColorFormat.theme_color`/`type`, `Hyperlink.url`/
   `runs` (live run proxies inside `w:hyperlink`), writable
@@ -469,7 +477,10 @@ tpl.save("out.docx")                         # or io.BytesIO()
   `int`→`vt:i4`, `float`→`vt:r8`, `datetime`→`vt:filetime`; reading returns
   the corresponding Python types. Supports `in`/`len()`/iteration/`del`/
   `get/keys/values/items`; the part (with its content-type override and
-  package relationship) is created on first write when missing.
+  package relationship) is created on first write when missing. Assigning a
+  property also refreshes the cached result of matching DOCPROPERTY fields in
+  body and headers/footers (the field machinery is kept), so direct-to-PDF
+  exports show the new value without a manual field update.
 - `RichText`/`R`, `RichTextParagraph`/`RP`, `Listing`, `InlineImage`, `Subdoc`
   (`RichText.xml` is assignable; `InlineImage` exposes its constructor
   arguments — `tpl`/`image_descriptor`/`width`/`height`/`anchor`/`title`/
@@ -494,6 +505,11 @@ tpl.save("out.docx")                         # or io.BytesIO()
   c.append("chapter2.docx")
   c.save("out.docx")            # or io.BytesIO()
   ```
+
+  Part-name collisions are safe: when master and appended documents both
+  contain `chart1.xml` / `oleObject1.bin` / embedded workbooks, the appended
+  part is copied under a fresh name instead of being silently dropped
+  (byte-identical parts are reused).
 
   Full docxcompose API: `insert(index, doc)` inserts at a body position
   (`append_index()` gives the append position), `append(doc, remove_property_fields=False)`
@@ -573,6 +589,11 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
   `eq_true/eq_false` (exact `== True`/`== False` semantics)
 - **jinja2 default globals**: `cycler` (`.next()`/`.current`/`.reset()`),
   `joiner(sep)`, `lipsum(n, html, min, max)`, `namespace`
+- **rich Python numbers/dates**: `decimal.Decimal` and `fractions.Fraction`
+  become native floats so arithmetic works (lossy, see Limitations);
+  datetime/date/timedelta arithmetic via `days_between(a, b)`,
+  `add_days(d, n)`, `add_timedelta(d, days=..., hours=...)`; ordering
+  comparisons (`<`/`>`) work directly on wrapped Python objects
 - **Python object interop**: attribute/item access, method calls, iteration,
   `__len__` truthiness, `__eq__/__lt__` comparisons, `__html__()` protocol,
   dict insertion-order iteration, i128 big integers, `True/False/None` rendered
@@ -581,7 +602,7 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
 #### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 581 unit tests
+.venv/bin/python -m pytest tests/ -q          # 593 unit tests
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # needs crosscheck group
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -633,6 +654,9 @@ with `llvm-cov`.
 - The semi-public pipeline methods (`patch_xml`/`render_xml_part`/`build_xml`/
   `map_tree`/...) take and return XML strings (and part zip-paths) instead of
   lxml trees/Part objects.
+- `decimal.Decimal` and `fractions.Fraction` values are converted to native
+  floats on the way into templates: arithmetic works, but type identity and
+  exact decimal formatting are lost (e.g. `Decimal("10.50")` prints `10.5`).
 - Undefined variables render as an empty string (minijinja's lenient
   behavior); jinja2's default `DebugUndefined` instead echoes the variable
   name (`{{ foo }}` prints `foo`). A `jinja_env` with `StrictUndefined` or
@@ -674,7 +698,7 @@ with `llvm-cov`.
   复现——引用数字前请用你自己的模板复测；引擎内部优化见[性能](#性能)。
 - **无缝替代**：Python API 与模板语法（`{{ var }}`、`{%tr %}`/`{%tc %}`/`{%p %}`、
   `RichText`、`InlineImage`、`Subdoc` 等）与 docxtpl 几乎完全一致，迁移通常只需改一行 import。
-  已通过 docxtpl 官方测试套件（32 个真实模板）、581 个自建测试，并有与 docxtpl 输出自动
+  已通过 docxtpl 官方测试套件（32 个真实模板）、593 个自建测试，并有与 docxtpl 输出自动
   交叉比对的工具（`tests/crosscheck.py`）。
 - **一个引擎，两种语言**：同一渲染器同时提供原生 Rust crate，Rust 服务/CLI 可以完全不
   经过 Python 渲染 docx 模板。
@@ -784,7 +808,7 @@ debug 构建 + CPython 3.13 实测（除特别注明外），release 构建会�
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.3", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
+docxtplrs = { version = "0.3.4", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
 minijinja = "2"
 ```
 
@@ -877,7 +901,10 @@ uv add --editable /path/to/docxtplrs
 ```
 
 wheel 为原生 `cp313` 构建。其他 Python 版本需在对应版本下构建，或把 `Cargo.toml`
-中 pyo3 改为 `abi3-py312` 以产出单个通用 wheel。
+如需单个适配全部 CPython >= 3.10 的通用 wheel，用 `abi3` feature
+（`pyo3/abi3-py310`）构建；`.github/workflows/wheels.yml` 在版本 tag 上构建并
+发布 Linux（x86_64/aarch64）、macOS（x86_64/arm64）、Windows 的 abi3 wheel。
+包内附 `docxtplrs.pyi` 类型存根与 `py.typed`，支持 IDE 补全与静态类型检查。
 
 #### 自行构建 wheel
 
@@ -892,10 +919,9 @@ env -u CONDA_PREFIX uv run maturin build --release
 其他变体：
 
 ```bash
-# abi3 通用 wheel（一份通吃 CPython >= 3.12）：
-#   1. 把 Cargo.toml 的 pyo3 改为 features = ["abi3-py312"]
-#   2. 构建
-uv run maturin build --release        # -> docxtplrs-...-cp312-abi3-....whl
+# abi3 通用 wheel（一份通吃 CPython >= 3.10）：
+uv run maturin build --release --features extension-module,abi3
+#   -> docxtplrs-...-cp310-abi3-....whl
 
 # 指定 Python 版本构建：把 maturin 指向对应解释器
 uv run maturin build --release -i python3.12
@@ -978,7 +1004,9 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   代理（`tag/text/attrib/get/set/remove_attr/find/findall/children/append/
   insert/remove/xml`），覆盖 python-docx `.element` 的常见用法（如用
   `settings.element` 设置 `w:zoom`）；另有 `OxmlElement(tag)`/`parse_xml(xml)`
-  构造的游离元素与 `qn(tag)` 前缀校验
+  构造的游离元素与 `qn(tag)` 前缀校验；导航 `getparent()`/`addnext()`/
+  `addprevious()`/`nsmap` 与基础 XPath 子集（后代/子级路径、`*`、
+  `[@attr]`/`[@attr='v']`/`[n]` 谓词，位置谓词按父节点分组）
 - 更多 python-docx 对齐：`RGBColor`（元组语义）、`ColorFormat.rgb` 返回
   `RGBColor`、`ColorFormat.theme_color`/`type`、`Hyperlink.url`/`runs`
   （w:hyperlink 内嵌 run 的实时代理）、可写的 `InlineShape.width`/`height`
@@ -1009,6 +1037,8 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   `int`→`vt:i4`、`float`→`vt:r8`、`datetime`→`vt:filetime`；读取时返回对应
   Python 类型。支持 `in`/`len()`/迭代/`del`/`get/keys/values/items`；
   文档没有 custom.xml 时首次写入会自动创建（含 content-type override 与包关系）。
+  给属性赋值还会同步刷新正文与页眉页脚中匹配的 DOCPROPERTY 域的缓存值
+  （保留域结构），无需手动刷新域即可直接转 PDF。
 - `RichText`/`R`、`RichTextParagraph`/`RP`、`Listing`、`InlineImage`、`Subdoc`
   （`RichText.xml` 可直接赋值；`InlineImage` 的构造参数——`tpl`/
   `image_descriptor`/`width`/`height`/`anchor`/`title`/`descr`——可只读取回；
@@ -1030,6 +1060,10 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   c.append("chapter2.docx")
   c.save("out.docx")            # 或 io.BytesIO()
   ```
+
+  部件名冲突安全：主文档与被拼接文档同时含 `chart1.xml`/`oleObject1.bin`/
+  嵌入工作簿时，被拼接部件以新名字复制（字节一致的部件直接复用），不再被
+  静默丢弃。
 
   完整 docxcompose API：`insert(index, doc)` 插入到正文指定位置
   （`append_index()` 返回 append 的位置）；`append(doc, remove_property_fields=False)`
@@ -1105,6 +1139,10 @@ tpl.render(context, jinja_env=env)
   `eq_true/eq_false`（精确的 `== True`/`== False` 语义）
 - **jinja2 默认全局函数**：`cycler`（`.next()`/`.current`/`.reset()`）、
   `joiner(sep)`、`lipsum(n, html, min, max)`、`namespace`
+- **Python 富数值/日期**：`decimal.Decimal` 与 `fractions.Fraction` 转为
+  原生浮点以便算术运算（有损，见限制）；datetime/date/timedelta 算术经
+  `days_between(a, b)`、`add_days(d, n)`、`add_timedelta(d, days=..., hours=...)`；
+  包装对象的 `<`/`>` 比较可直接使用
 - **Python 对象互操作**：属性/下标访问、方法调用、迭代、`__len__` 真值、
   `__eq__/__lt__` 比较、`__html__()` 协议、dict 插入序迭代、i128 大整数、
   `True/False/None` 按 Python 风格渲染、`in` 包含运算
@@ -1112,7 +1150,7 @@ tpl.render(context, jinja_env=env)
 #### 测试
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 581 个单元测试
+.venv/bin/python -m pytest tests/ -q          # 593 个单元测试
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # 需要 crosscheck 依赖组
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -1154,6 +1192,8 @@ tpl.render(context, jinja_env=env)
 - zip 输出保留压缩方式与时间戳，但不保证与 python-docx 输出逐字节一致。
 - 半公开管线方法（`patch_xml`/`render_xml_part`/`build_xml`/`map_tree` 等）
   的出入参为 XML 字符串（及 part 的 zip 路径），而非 lxml 树/Part 对象。
+- `decimal.Decimal` 与 `fractions.Fraction` 在进入模板时转为原生浮点：
+  算术可用，但类型与精确十进制格式不保留（如 `Decimal("10.50")` 输出 `10.5`）。
 - 未定义变量渲染为空字符串（minijinja 的 lenient 行为）；jinja2 默认的
   `DebugUndefined` 会回显变量名（`{{ foo }}` 打印出 `foo`）。给 `render()`
   传带 `StrictUndefined`/`ChainableUndefined` 的 `jinja_env` 会被遵守。
@@ -1180,7 +1220,7 @@ tpl.render(context, jinja_env=env)
 ```
 src/            Rust sources (17 modules, see AGENTS.md)   Rust 源码
 python/         Python package shell (__init__ + __main__ CLI)
-tests/          581 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
+tests/          593 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
 examples/       render.rs (Rust API), patch_dbg.rs (large-doc debugging), bench.rs (stage timings)
 AGENTS.md       Notes for AI coding assistants              给 AI 助手的项目说明
 ```

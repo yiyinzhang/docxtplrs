@@ -34,6 +34,10 @@ pub struct PyXmlElement {
     pub path: Vec<usize>,
     /// Root of a detached tree, shared with all proxies into it.
     pub owned: Option<Rc<RefCell<Element>>>,
+    /// Serialized form of the element at proxy creation, used to re-locate
+    /// it after sibling insertions shifted its index (lxml identity
+    /// semantics).
+    pub fingerprint: Option<String>,
 }
 
 fn nav<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
@@ -99,11 +103,28 @@ impl PyXmlElement {
     fn child(&self, py: Python<'_>, idx: usize) -> PyXmlElement {
         let mut path = self.path.clone();
         path.push(idx);
+        self.make(py, path)
+    }
+
+    /// Build a proxy for `path`, capturing the element's serialized form so
+    /// later sibling insertions can re-locate it by content.
+    fn make(&self, py: Python<'_>, path: Vec<usize>) -> PyXmlElement {
+        let fingerprint = self
+            .with_root(py, |root| {
+                nav(root, &path).map(|e| {
+                    let mut s = String::new();
+                    e.serialize(&mut s);
+                    s
+                })
+            })
+            .ok()
+            .flatten();
         PyXmlElement {
             tpl: self.tpl.as_ref().map(|t| t.clone_ref(py)),
             part: self.part.clone(),
             path,
             owned: self.owned.clone(),
+            fingerprint,
         }
     }
 
@@ -345,6 +366,342 @@ impl PyXmlElement {
         }
         Ok(format!("<XmlElement {} of {}>", self.tag(py)?, self.part))
     }
+
+    /// Parent element (lxml getparent), None at the root.
+    fn getparent(&self, py: Python<'_>) -> Option<PyXmlElement> {
+        if self.path.is_empty() {
+            return None;
+        }
+        Some(self.make(py, self.path[..self.path.len() - 1].to_vec()))
+    }
+
+    /// Insert a fragment as the following sibling (lxml addnext).
+    fn addnext(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.add_sibling(py, obj, true)
+    }
+
+    /// Insert a fragment as the preceding sibling (lxml addprevious).
+    fn addprevious(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.add_sibling(py, obj, false)
+    }
+
+    /// Namespace declarations in scope (lxml nsmap): prefix -> uri, with ""
+    /// for the default namespace.
+    #[getter]
+    fn nsmap(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let decls = self.with_root(py, |root| {
+            let mut out: Vec<(String, String)> = Vec::new();
+            let mut collect = |el: &Element| {
+                for (k, v) in &el.attrs {
+                    let name = k.as_str();
+                    if name == "xmlns" {
+                        out.push((String::new(), v.clone()));
+                    } else if let Some(p) = name.strip_prefix("xmlns:") {
+                        out.push((p.to_string(), v.clone()));
+                    }
+                }
+            };
+            collect(root);
+            let mut cur = root;
+            for &i in &self.path {
+                let Some(next) = cur
+                    .children
+                    .iter()
+                    .filter_map(|c| match c {
+                        Node::Elem(e) => Some(e),
+                        _ => None,
+                    })
+                    .nth(i)
+                else {
+                    break;
+                };
+                cur = next;
+                collect(cur);
+            }
+            out
+        })?;
+        let d = PyDict::new(py);
+        for (k, v) in decls {
+            d.set_item(k, v)?;
+        }
+        Ok(d.unbind())
+    }
+
+    /// Basic XPath subset: `.//tag`, `//tag`, `./tag`, `tag`, `*`, paths with
+    /// `/` and `//`, and predicates `[@attr]`, `[@attr='val']`, `[n]`
+    /// (1-based, per parent).
+    fn xpath(&self, py: Python<'_>, expr: &str) -> PyResult<Vec<PyXmlElement>> {
+        let steps = xpath_parse(expr)?;
+        let paths = self.with_root(py, |root| {
+            let base = if expr.starts_with('/') {
+                Vec::new()
+            } else {
+                self.path.clone()
+            };
+            xpath_eval(root, &base, &steps)
+        })?;
+        Ok(paths.into_iter().map(|p| self.make(py, p)).collect())
+    }
+}
+
+impl PyXmlElement {
+    fn add_sibling(&self, py: Python<'_>, obj: &Bound<'_, PyAny>, after: bool) -> PyResult<()> {
+        if self.path.is_empty() {
+            return Err(PyValueError::new_err("cannot add a sibling at the root"));
+        }
+        let frag = fragment_element(py, obj)?;
+        let parent_path = self.path[..self.path.len() - 1].to_vec();
+        let idx = self.path[self.path.len() - 1];
+        self.edit_root(py, |root| {
+            let target = {
+                // lxml identity semantics: re-locate the element by its
+                // serialized fingerprint, since earlier sibling insertions
+                // may have shifted its index
+                let mut current = idx;
+                if let Some(fp) = &self.fingerprint {
+                    let mut seen = 0usize;
+                    let mut found = None;
+                    if let Some(parent) = nav(root, &parent_path) {
+                        for c in &parent.children {
+                            let Node::Elem(e) = c else { continue };
+                            let mut s = String::new();
+                            e.serialize(&mut s);
+                            if &s == fp {
+                                found = Some(seen);
+                                break;
+                            }
+                            seen += 1;
+                        }
+                    }
+                    if let Some(i) = found {
+                        current = i;
+                    }
+                }
+                if after { current + 1 } else { current }
+            };
+            let Some(parent) = nav_mut(root, &parent_path) else {
+                return;
+            };
+            let pos = parent
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c, Node::Elem(_)))
+                .map(|(i, _)| i)
+                .nth(target)
+                .unwrap_or(parent.children.len());
+            parent.children.insert(pos, Node::Elem(frag));
+        })
+    }
+
+    /// Access the root of the tree this element belongs to (attached part
+    /// root or detached owned root).
+    fn with_root<R>(&self, py: Python<'_>, f: impl FnOnce(&Element) -> R) -> PyResult<R> {
+        if let Some(root) = &self.owned {
+            return Ok(f(&root.borrow()));
+        }
+        let tpl = self.tpl.as_ref().expect("attached element has a template");
+        with_core(tpl, py, |core| {
+            core.part_dom(&self.part)
+                .map(|dom| f(&dom.root))
+                .map_err(py_err)
+        })
+    }
+
+    /// Mutating access to the tree root; attached parts are written back on
+    /// the next flush.
+    fn edit_root<R>(&self, py: Python<'_>, f: impl FnOnce(&mut Element) -> R) -> PyResult<R> {
+        if let Some(root) = &self.owned {
+            return Ok(f(&mut root.borrow_mut()));
+        }
+        let tpl = self.tpl.as_ref().expect("attached element has a template");
+        with_core(tpl, py, |core| {
+            let r = {
+                let dom = core.part_dom(&self.part).map_err(py_err)?;
+                f(&mut dom.root)
+            };
+            core.mark_part_dirty(&self.part);
+            Ok(r)
+        })
+    }
+}
+
+// ---------------------------------------------------------------- xpath subset
+
+#[derive(Debug)]
+enum XPred {
+    AttrExists(String),
+    AttrEq(String, String),
+    Index(usize),
+}
+
+#[derive(Debug)]
+struct XStep {
+    descendant: bool,
+    name: String,
+    preds: Vec<XPred>,
+}
+
+fn xpath_parse(expr: &str) -> PyResult<Vec<XStep>> {
+    let mut steps = Vec::new();
+    let mut rest = expr.trim();
+    let mut descendant_next = false;
+    if rest == "." {
+        return Ok(steps);
+    }
+    loop {
+        // separator before the next step
+        if let Some(r) = rest.strip_prefix("//") {
+            descendant_next = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix(".//") {
+            rest = r;
+            descendant_next = true;
+        } else if let Some(r) = rest.strip_prefix("./") {
+            rest = r;
+            descendant_next = false;
+        } else if let Some(r) = rest.strip_prefix('/') {
+            descendant_next = false;
+            rest = r;
+        }
+        if rest.is_empty() {
+            break;
+        }
+        // take up to the next unquoted '/'
+        let mut depth = 0usize;
+        let mut quote = '\0';
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            match c {
+                '\'' | '"' if quote == '\0' => quote = c,
+                c if c == quote => quote = '\0',
+                '[' if quote == '\0' => depth += 1,
+                ']' if quote == '\0' => depth = depth.saturating_sub(1),
+                '/' if quote == '\0' && depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (seg, tail) = rest.split_at(end);
+        rest = tail;
+        let mut name = seg;
+        let mut preds = Vec::new();
+        // extract predicates
+        while let Some(open) = name.find('[') {
+            let close = name[open..]
+                .find(']')
+                .map(|c| open + c)
+                .ok_or_else(|| PyValueError::new_err(format!("unclosed predicate in {:?}", seg)))?;
+            let pred = name[open + 1..close].trim();
+            if let Some(n) = pred.strip_prefix('@') {
+                if let Some((attr, val)) = n.split_once('=') {
+                    let val = val.trim().trim_matches(|c| c == '\'' || c == '"');
+                    preds.push(XPred::AttrEq(attr.trim().to_string(), val.to_string()));
+                } else {
+                    preds.push(XPred::AttrExists(n.trim().to_string()));
+                }
+            } else {
+                let idx: usize = pred
+                    .parse()
+                    .map_err(|_| PyValueError::new_err(format!("unsupported predicate [{:?}]", pred)))?;
+                preds.push(XPred::Index(idx));
+            }
+            name = &name[close + 1..];
+        }
+        // name may only remain before the first '[': recompute cleanly
+        let bare = seg.split('[').next().unwrap_or("").trim();
+        if bare.is_empty() {
+            return Err(PyValueError::new_err(format!("invalid xpath step {:?}", seg)));
+        }
+        steps.push(XStep {
+            descendant: descendant_next,
+            name: bare.to_string(),
+            preds,
+        });
+        descendant_next = false;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    Ok(steps)
+}
+
+fn descendant_paths(root: &Element, base: &[usize], out: &mut Vec<Vec<usize>>) {
+    let mut idx = 0usize;
+    for c in &root.children {
+        let Node::Elem(e) = c else { continue };
+        let mut p = base.to_vec();
+        p.push(idx);
+        out.push(p.clone());
+        descendant_paths(e, &p, out);
+        idx += 1;
+    }
+}
+
+fn child_paths_of(root: &Element, base: &[usize]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for c in &root.children {
+        if matches!(c, Node::Elem(_)) {
+            let mut p = base.to_vec();
+            p.push(idx);
+            out.push(p);
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn xpath_eval(root: &Element, base: &[usize], steps: &[XStep]) -> Vec<Vec<usize>> {
+    if steps.is_empty() {
+        return vec![base.to_vec()];
+    }
+    let mut current: Vec<Vec<usize>> = vec![base.to_vec()];
+    for step in steps {
+        let mut next: Vec<Vec<usize>> = Vec::new();
+        for node in &current {
+            let Some(el) = nav(root, node) else { continue };
+            let candidates = if step.descendant {
+                let mut out = Vec::new();
+                descendant_paths(el, node, &mut out);
+                out
+            } else {
+                child_paths_of(el, node)
+            };
+            let mut matched: Vec<Vec<usize>> = candidates
+                .into_iter()
+                .filter(|p| {
+                    let Some(cand) = nav(root, p) else { return false };
+                    if step.name != "*" && cand.name.as_str() != step.name {
+                        return false;
+                    }
+                    step.preds.iter().all(|pred| match pred {
+                        XPred::AttrExists(a) => cand.get_attr(a).is_some(),
+                        XPred::AttrEq(a, v) => cand.get_attr(a) == Some(v.as_str()),
+                        XPred::Index(_) => true,
+                    })
+                })
+                .collect();
+            // positional predicates apply per parent, in document order
+            for pred in &step.preds {
+                if let XPred::Index(n) = pred {
+                    matched = if *n >= 1 && *n <= matched.len() {
+                        vec![matched[*n - 1].clone()]
+                    } else {
+                        Vec::new()
+                    };
+                }
+            }
+            next.extend(matched);
+        }
+        // dedupe, preserving document order
+        let mut seen = std::collections::HashSet::new();
+        next.retain(|p| seen.insert(p.clone()));
+        current = next;
+    }
+    current
 }
 
 /// python-docx OxmlElement: a new detached element with the given
@@ -357,6 +714,7 @@ pub fn oxml_element(tag: &str) -> PyXmlElement {
         part: String::new(),
         path: Vec::new(),
         owned: Some(Rc::new(RefCell::new(Element::new(tag)))),
+        fingerprint: Some(format!("<{}/>", tag)),
     }
 }
 
@@ -365,11 +723,17 @@ pub fn oxml_element(tag: &str) -> PyXmlElement {
 pub fn parse_xml(xml: &str) -> PyResult<PyXmlElement> {
     let dom = Document::parse(xml)
         .map_err(|e| PyValueError::new_err(format!("invalid XML: {}", e)))?;
+    let fingerprint = {
+        let mut s = String::new();
+        dom.root.serialize(&mut s);
+        s
+    };
     Ok(PyXmlElement {
         tpl: None,
         part: String::new(),
         path: Vec::new(),
         owned: Some(Rc::new(RefCell::new(dom.root))),
+        fingerprint: Some(fingerprint),
     })
 }
 

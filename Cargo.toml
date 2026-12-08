@@ -1,6 +1,6 @@
 [package]
 name = "docxtplrs"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Rust implementation of python-docx-template (docxtpl): render docx templates with Jinja2 syntax (minijinja), native zip/XML handling, plus optional Python bindings via PyO3"
 license = "LGPL-2.1-or-later"
@@ -32,6 +32,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["python"]
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
+abi3 = ["pyo3/abi3-py310"]
 
 [profile.release]
 lto = "fat"

@@ -46,7 +46,7 @@ fn with_current_core<R>(f: impl FnOnce(&mut TplCore, &str) -> R) -> Option<R> {
 use minijinja::value::{Enumerator, Object, ObjectRepr, Value};
 use minijinja::{Error, ErrorKind};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple};
 use std::fmt;
 use std::sync::Arc;
 
@@ -192,6 +192,19 @@ pub fn py_to_value(
         if let Ok(s) = html.extract::<String>() {
             return Ok(Value::from_safe_string(s));
         }
+    }
+    // Decimal/Fraction become native floats so template arithmetic works:
+    // minijinja cannot overload operators on custom objects. This is a
+    // documented lossy conversion (type identity and exact decimal
+    // formatting are not preserved).
+    let ty = obj.get_type();
+    let type_name = ty.name().map(|n| n.to_string()).unwrap_or_default();
+    let type_module = ty.module().map(|m| m.to_string()).unwrap_or_default();
+    if (type_name == "Decimal" && type_module == "decimal")
+        || (type_name == "Fraction" && type_module == "fractions")
+    {
+        let f = obj.call_method0("__float__")?.extract::<f64>()?;
+        return Ok(Value::from(f));
     }
     // arbitrary python object: wrap for lazy attribute/method access
     Ok(Value::from_object(PyWrapper::new(obj.clone().unbind())))
@@ -591,4 +604,46 @@ impl Object for PyWrapper {
     fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
+}
+
+
+fn mj_pyerr(e: PyErr) -> minijinja::Error {
+    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+}
+
+/// days_between(end, start) -> (end - start).days
+pub fn py_days_between(a: &Value, b: &Value) -> Result<Value, minijinja::Error> {
+    Python::attach(|py| {
+        let pa = value_to_py(py, a).map_err(mj_pyerr)?;
+        let pb = value_to_py(py, b).map_err(mj_pyerr)?;
+        let operator = PyModule::import(py, "operator").map_err(mj_pyerr)?;
+        let delta = operator.call_method1("sub", (pa, pb)).map_err(mj_pyerr)?;
+        let days = delta
+            .getattr("days")
+            .map_err(mj_pyerr)?
+            .extract::<i64>()
+            .map_err(mj_pyerr)?;
+        Ok(Value::from(days))
+    })
+}
+
+/// add_timedelta(d, **kwargs) -> d + datetime.timedelta(**kwargs)
+pub fn py_add_timedelta(d: &Value, kwargs: &[(String, Value)]) -> Result<Value, minijinja::Error> {
+    Python::attach(|py| {
+        let pd = value_to_py(py, d).map_err(mj_pyerr)?;
+        let kw = PyDict::new(py);
+        for (k, v) in kwargs {
+            kw.set_item(k, value_to_py(py, v).map_err(mj_pyerr)?)
+                .map_err(mj_pyerr)?;
+        }
+        let td = PyModule::import(py, "datetime")
+            .map_err(mj_pyerr)?
+            .getattr("timedelta")
+            .map_err(mj_pyerr)?
+            .call((), Some(&kw))
+            .map_err(mj_pyerr)?;
+        let operator = PyModule::import(py, "operator").map_err(mj_pyerr)?;
+        let res = operator.call_method1("add", (pd, td)).map_err(mj_pyerr)?;
+        py_to_value_render(&res).map_err(mj_pyerr)
+    })
 }

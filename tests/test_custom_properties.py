@@ -225,3 +225,46 @@ def test_document_facade_custom_properties():
     assert tpl.custom_properties["via_doc"] == "yes"
     # and through the docx property / __getattr__ delegation
     assert tpl.docx.custom_properties["via_doc"] == "yes"
+
+
+# ---------------- DOCPROPERTY cached-value refresh ----------------
+
+
+def _field_doc():
+    simple = (
+        '<w:p><w:fldSimple w:instr=" DOCPROPERTY dept \\* MERGEFORMAT">'
+        '<w:r><w:t>OLD</w:t></w:r></w:fldSimple></w:p>'
+    )
+    complex_ = (
+        '<w:p>'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        '<w:r><w:instrText xml:space="preserve"> DOCPROPERTY dept \\* MERGEFORMAT </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        '<w:r><w:t>OLD1</w:t></w:r><w:r><w:t>OLD2</w:t></w:r>'
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '</w:p>'
+    )
+    return simple + complex_
+
+
+def test_set_property_refreshes_cached_field_values():
+    tpl = tpl_of(_field_doc())
+    tpl.custom_properties["dept"] = "R&D"
+    xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
+    assert "R&amp;D" in xml
+    assert "OLD" not in xml
+    # the field machinery is preserved (not dissolved)
+    assert "w:fldSimple" in xml and "fldChar" in xml
+    # the second cached run no longer carries a stale remainder
+    assert "OLD1" not in xml and "OLD2" not in xml
+
+
+def test_refresh_also_covers_headers_and_noop_for_unknown_names():
+    tpl = tpl_of(_field_doc(), headers={"header1.xml": _field_doc()})
+    tpl.custom_properties["dept"] = "HQ"
+    xml = read_docx_part(saved_bytes(tpl), "word/header1.xml")
+    assert "HQ" in xml and "OLD" not in xml
+    # a property with no fields anywhere is a no-op
+    tpl.custom_properties["other"] = "x"
+    xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
+    assert "HQ" in xml and ">x<" not in xml

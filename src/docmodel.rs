@@ -459,6 +459,7 @@ impl PyRun {
                             part: DOCUMENT_PART.to_string(),
                             path,
                             owned: None,
+                            fingerprint: None,
                         },
                     ) {
                         out.push(v.into_any());
@@ -1753,6 +1754,7 @@ impl PyStyles {
             part: "word/styles.xml".to_string(),
             path: Vec::new(),
             owned: None,
+                            fingerprint: None,
         })
     }
 
@@ -2285,6 +2287,7 @@ impl PySettings {
             part: "word/settings.xml".to_string(),
             path: Vec::new(),
             owned: None,
+                            fingerprint: None,
         })
     }
 
@@ -2450,6 +2453,7 @@ impl PyDocument {
             part: DOCUMENT_PART.to_string(),
             path: Vec::new(),
             owned: None,
+                            fingerprint: None,
         }
     }
 

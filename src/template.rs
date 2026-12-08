@@ -1373,6 +1373,28 @@ pub fn make_env(autoescape: bool, core: &TplCore) -> Environment<'static> {
         },
     );
 
+    // datetime/date/timedelta arithmetic helpers: minijinja cannot overload
+    // operators on custom objects, so these call Python's operator module
+    // on the wrapped values.
+    #[cfg(feature = "python")]
+    {
+        env.add_function("days_between", |a: Value, b: Value| {
+            crate::pybridge::py_days_between(&a, &b)
+        });
+        env.add_function("add_days", |d: Value, n: i64| {
+            crate::pybridge::py_add_timedelta(&d, &[("days".to_string(), Value::from(n))])
+        });
+        env.add_function("add_timedelta", |d: Value, kwargs: minijinja::value::Kwargs| {
+            let mut pairs = Vec::new();
+            for name in kwargs.args() {
+                if let Ok(v) = kwargs.get::<Value>(name) {
+                    pairs.push((name.to_string(), v));
+                }
+            }
+            crate::pybridge::py_add_timedelta(&d, &pairs)
+        });
+    }
+
     // bool/None tests must match our jinja2-faithful wrappers
     env.add_test("true", |value: Value| -> bool {
         if matches!(value.kind(), minijinja::value::ValueKind::Bool) {

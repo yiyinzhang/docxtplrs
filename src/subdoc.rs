@@ -190,14 +190,16 @@ pub(crate) fn subdoc_xml_info_opts(
             hf_parts.push(new_part);
             pkg.add_rel(DOCUMENT_PART, &rel.rel_type, &target, false)
         } else if !rel.is_external {
-            // recursively copy the target part and its own relationships
+            // recursively copy the target part and its own relationships;
+            // colliding part names (chart1.xml, oleObject1.bin, …) get a
+            // fresh name so the master's own parts are never shadowed
             let target_part = resolve_target(DOCUMENT_PART, &rel.target);
             if !sub_pkg.contains(&target_part) {
                 continue;
             }
             let pkg = tpl.package.as_mut().ok_or("package not loaded")?;
-            copy_part_recursive(pkg, &sub_pkg, &target_part, &target_part, 0);
-            let target = crate::package::relative_target(DOCUMENT_PART, &target_part);
+            let new_part = copy_part_renamed_at(pkg, &sub_pkg, &target_part, 0);
+            let target = crate::package::relative_target(DOCUMENT_PART, &new_part);
             pkg.add_rel(DOCUMENT_PART, &rel.rel_type, &target, false)
         } else {
             let pkg = tpl.package.as_mut().ok_or("package not loaded")?;
@@ -367,9 +369,17 @@ fn master_resume_sectpr(tpl: &mut TplCore) -> Option<String> {
 
 /// Copy a part into the master, allocating a fresh part name on collision
 /// (word/header1.xml -> word/header2.xml). Returns the master part name.
+/// Byte-identical parts are reused instead of duplicated.
 fn copy_part_renamed(master: &mut Package, sub: &Package, part: &str) -> String {
+    copy_part_renamed_at(master, sub, part, 0)
+}
+
+fn copy_part_renamed_at(master: &mut Package, sub: &Package, part: &str, depth: usize) -> String {
     if !master.contains(part) {
-        copy_part_recursive(master, sub, part, part, 0);
+        copy_part_recursive(master, sub, part, part, depth);
+        return part.to_string();
+    }
+    if master.get(part) == sub.get(part) {
         return part.to_string();
     }
     let (dir, file) = match part.rfind('/') {
@@ -384,7 +394,7 @@ fn copy_part_renamed(master: &mut Package, sub: &Package, part: &str) -> String 
     for n in 1..1000 {
         let cand = format!("{}{}{}{}", dir, base, n, ext);
         if !master.contains(&cand) {
-            copy_part_recursive(master, sub, part, &cand, 0);
+            copy_part_recursive(master, sub, part, &cand, depth);
             return cand;
         }
     }
@@ -703,10 +713,12 @@ fn copy_part_recursive(master: &mut Package, sub: &Package, src: &str, dst: &str
                     master.add_rel(dst, &rel.rel_type, &rel.target, true)
                 } else {
                     let target = resolve_target(src, &rel.target);
-                    if sub.contains(&target) {
-                        copy_part_recursive(master, sub, &target, &target, depth + 1);
-                    }
-                    let rel_target = crate::package::relative_target(dst, &target);
+                    let new_part = if sub.contains(&target) {
+                        copy_part_renamed_at(master, sub, &target, depth + 1)
+                    } else {
+                        target.clone()
+                    };
+                    let rel_target = crate::package::relative_target(dst, &new_part);
                     master.add_rel(dst, &rel.rel_type, &rel_target, false)
                 };
                 rid_map.insert(rel.id.clone(), new_rid);

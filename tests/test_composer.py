@@ -349,3 +349,66 @@ def test_doc_returns_snapshot_facade():
     c.append(io.BytesIO(make_docx(tp("two"))))
     assert "two" not in [p.text for p in doc.paragraphs]
     assert "two" in [p.text for p in c.doc.paragraphs]
+
+
+# ---------------- part-name collisions (charts / OLE / embeddings) ----------------
+
+CHART_RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
+OLE_RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"
+PKG_RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package"
+
+
+def _chart_doc(text, chart_xml, xlsx):
+    return make_docx(
+        tp(text),
+        extra_doc_rels=[("rIdC", CHART_RT, "charts/chart1.xml")],
+        extra_files={
+            "word/charts/chart1.xml": chart_xml.encode(),
+            "word/charts/_rels/chart1.xml.rels": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="rId1" Type="{PKG_RT}" Target="../embeddings/book1.xlsx"/>'
+                "</Relationships>"
+            ).encode(),
+            "word/embeddings/book1.xlsx": xlsx,
+        },
+    )
+
+
+def test_chart_part_name_collision_renamed():
+    master = _chart_doc("master", "<chart>MASTER</chart>", b"MASTER-XLSX")
+    sub = _chart_doc("sub", "<chart>SUB</chart>", b"SUB-XLSX")
+    data = compose(master, sub)
+    names = docx_names(data)
+    # the master's own parts are untouched
+    assert read_docx_part(data, "word/charts/chart1.xml") == "<chart>MASTER</chart>"
+    import zipfile
+
+    z = zipfile.ZipFile(io.BytesIO(data))
+    assert z.read("word/embeddings/book1.xlsx") == b"MASTER-XLSX"
+    # the subdoc's chart got a fresh name with its own content
+    new_charts = [n for n in names if n.startswith("word/charts/chart") and n != "word/charts/chart1.xml"]
+    assert len(new_charts) == 1
+    new_chart = new_charts[0]
+    assert read_docx_part(data, new_chart) == "<chart>SUB</chart>"
+    # and the merged document's chart relationship points at it
+    doc_rels = read_docx_part(data, "word/_rels/document.xml.rels")
+    assert new_chart.replace("word/", "") in doc_rels
+    # the embedded workbook also got a fresh name, referenced from the new chart's rels
+    new_chart_rels = read_docx_part(data, "word/charts/_rels/" + new_chart.rsplit("/", 1)[1] + ".rels")
+    assert "book1.xlsx" not in new_chart_rels
+    new_embeds = [n for n in names if n.startswith("word/embeddings/book") and n != "word/embeddings/book1.xlsx"]
+    assert len(new_embeds) == 1
+    assert z.read(new_embeds[0]) == b"SUB-XLSX"
+    assert new_embeds[0].replace("word/embeddings/", "") in new_chart_rels
+
+
+def test_identical_parts_reused_not_duplicated():
+    master = _chart_doc("master", "<chart>SAME</chart>", b"SAME-XLSX")
+    sub = _chart_doc("sub", "<chart>SAME</chart>", b"SAME-XLSX")
+    data = compose(master, sub)
+    names = docx_names(data)
+    charts = [n for n in names if n.startswith("word/charts/chart")]
+    embeds = [n for n in names if n.startswith("word/embeddings/book")]
+    assert charts == ["word/charts/chart1.xml"]
+    assert embeds == ["word/embeddings/book1.xlsx"]

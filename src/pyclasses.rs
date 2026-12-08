@@ -642,6 +642,7 @@ impl PyDocxTemplate {
                     part,
                     path: Vec::new(),
                     owned: None,
+                            fingerprint: None,
                 },
             ));
         }
@@ -2588,21 +2589,21 @@ fn custom_value_to_py(
 
 fn custom_value_from_py(value: &Bound<'_, PyAny>) -> PyResult<crate::customprops::CustomValue> {
     use crate::customprops::CustomValue as V;
-    use pyo3::types::{PyDateAccess, PyTimeAccess};
     // bool before int: Python's bool is a subclass of int
     if let Ok(b) = value.cast::<pyo3::types::PyBool>() {
         return Ok(V::Bool(b.is_true()));
     }
     if let Ok(dt) = value.cast::<pyo3::types::PyDateTime>() {
-        // naive datetimes are treated as UTC
+        // naive datetimes are treated as UTC; getattr also works on abi3
+        let get = |name: &str| -> PyResult<i32> { dt.getattr(name)?.extract() };
         return Ok(V::DateTime(format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            dt.get_year(),
-            dt.get_month(),
-            dt.get_day(),
-            dt.get_hour(),
-            dt.get_minute(),
-            dt.get_second()
+            get("year")?,
+            get("month")?,
+            get("day")?,
+            get("hour")?,
+            get("minute")?,
+            get("second")?
         )));
     }
     if let Ok(s) = value.extract::<String>() {
@@ -2658,7 +2659,11 @@ impl PyCustomProperties {
         let v = custom_value_from_py(value)?;
         self.with_pkg(py, |pkg| {
             crate::customprops::set_property(pkg, name, &v).map_err(to_pyerr)
+        })?;
+        crate::docmodel::with_core(&self.tpl, py, |core| {
+            crate::customprops::refresh_property_field_values(core, name)
         })
+        .map_err(to_pyerr)
     }
 
     fn __delitem__(&self, py: Python<'_>, name: &str) -> PyResult<()> {

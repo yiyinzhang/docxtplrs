@@ -231,3 +231,32 @@ def test_round_parity():
 def test_round_invalid_method():
     with pytest.raises(TemplateError):
         render_xml(tp("{{ 1.0|round(0,'bad') }}"), {})
+
+
+# ---------------- rich python types: decimal / datetime ----------------
+
+
+def test_decimal_arithmetic():
+    from decimal import Decimal
+
+    body = tp("{{ price * rate }}|{{ price + 1 }}|{{ price }}")
+    t = text_of(render_xml(body, {"price": Decimal("10.5"), "rate": Decimal("2")}))
+    assert t == "21.0|11.5|10.5"
+
+
+def test_fraction_arithmetic():
+    from fractions import Fraction
+
+    t = text_of(render_xml(tp("{{ f * 2 }}"), {"f": Fraction(3, 4)}))
+    assert t == "1.5"
+
+
+def test_datetime_helpers():
+    from datetime import date, datetime
+
+    ctx = {"start": date(2024, 1, 1), "end": date(2024, 1, 10), "dt": datetime(2024, 1, 1, 12, 0)}
+    assert text_of(render_xml(tp("{{ days_between(end, start) }}"), ctx)) == "9"
+    assert text_of(render_xml(tp("{{ add_days(start, 3).strftime('%Y-%m-%d') }}"), ctx)) == "2024-01-04"
+    assert text_of(render_xml(tp("{{ add_timedelta(dt, hours=2).strftime('%H:%M') }}"), ctx)) == "14:00"
+    # ordering comparisons already work through PyWrapper.rich_compare
+    assert text_of(render_xml(tp("{% if start < end %}LT{% endif %}"), ctx)) == "LT"

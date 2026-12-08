@@ -832,3 +832,73 @@ def test_composer_accepts_path_and_filelike(tmp_path):
     xml = read_docx_part(out.read_bytes(), "word/document.xml")
     assert "master" in text_of(xml)
     assert text_of(xml).count("appended") == 2
+
+
+# ---------------- XmlElement navigation / nsmap / xpath ----------------
+
+def test_xmlelement_getparent_and_siblings():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("hello"))))
+    body = tpl.element.find("w:body")
+    p = body.find("w:p")
+    assert p.getparent().tag == "w:body"
+    assert body.getparent().tag == "w:document"
+    assert tpl.element.getparent() is None
+    p.addprevious(f'<w:p {WNS}><w:r><w:t>before</w:t></w:r></w:p>')
+    p.addnext(f'<w:p {WNS}><w:r><w:t>after</w:t></w:r></w:p>')
+    assert [q.text for q in body.findall("w:p")] == ["before", "hello", "after"]
+    tpl.render({})
+    xml = saved_part(tpl, "word/document.xml")
+    text = text_of(xml)
+    assert text.index("before") < text.index("hello") < text.index("after")
+    with pytest.raises(ValueError):
+        tpl.element.addnext(f'<w:p {WNS}/>')
+
+
+def test_xmlelement_nsmap():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    ns = tpl.element.nsmap
+    assert ns["w"].endswith("wordprocessingml/2006/main")
+    assert "r" in ns
+
+
+def test_xmlelement_xpath_descendant_and_predicates():
+    body_xml = (
+        '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc></w:tr>'
+        '<w:tr><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+    )
+    tpl = DocxTemplate(io.BytesIO(make_docx(body_xml + tp("tail"))))
+    doc = tpl.element
+    assert len(doc.xpath(".//w:tr")) == 2
+    first = doc.xpath(".//w:tr[1]")
+    assert len(first) == 1 and first[0].text == "a"
+    assert doc.xpath(".//w:tr[2]")[0].text == "b"
+    assert doc.xpath(".//w:tr[3]") == []
+    assert [t.text for t in doc.xpath(".//w:t")] == ["a", "b", "tail"]
+    direct = doc.xpath("./w:body/w:p")
+    assert len(direct) == 1 and direct[0].text == "tail"
+    assert len(doc.xpath("//w:tc")) == 2
+    starred = doc.xpath(".//w:tc/*")
+    assert len(starred) == 2 and all(e.tag == "w:p" for e in starred)
+    assert doc.xpath(".//w:nope") == []
+    # getparent composes with xpath results
+    assert first[0].getparent().tag == "w:tbl"
+
+
+def test_xmlelement_xpath_attr_predicates():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("x"))))
+    el = tpl.settings.element
+    el.append(f'<w:zoom {WNS} w:percent="120"/>')
+    found = el.xpath(".//w:zoom[@w:percent='120']")
+    assert len(found) == 1
+    assert found[0].get("w:percent") == "120"
+    assert len(el.xpath(".//w:zoom[@w:percent]")) == 1
+    assert el.xpath(".//w:zoom[@w:percent='99']") == []
+
+
+def test_xmlelement_xpath_detached():
+    from docxtplrs import parse_xml
+
+    frag = parse_xml(f'<w:foo {WNS}><w:bar/><w:baz><w:bar w:v="1"/></w:baz></w:foo>')
+    assert len(frag.xpath(".//w:bar")) == 2
+    assert frag.xpath(".//w:bar")[0].getparent().tag == "w:foo"
+    assert frag.xpath("./w:baz/w:bar[@w:v='1']")[0].get("w:v") == "1"
