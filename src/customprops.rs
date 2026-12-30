@@ -297,21 +297,6 @@ fn property_field_parts(core: &mut TplCore) -> Vec<String> {
     parts
 }
 
-fn sdt_at_path<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
-    let mut cur = root;
-    for &i in path {
-        cur = cur
-            .children
-            .iter()
-            .filter_map(|c| match c {
-                Node::Elem(e) => Some(e),
-                _ => None,
-            })
-            .nth(i)?;
-    }
-    Some(cur)
-}
-
 fn sdt_at_path_mut<'a>(root: &'a mut Element, path: &[usize]) -> Option<&'a mut Element> {
     let mut cur = root;
     for &i in path {
