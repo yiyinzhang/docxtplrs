@@ -244,6 +244,20 @@ impl PyDocxTemplate {
         self.core.borrow_mut().allow_missing_pics = v;
     }
 
+    /// Instruction budget for one render (minijinja fuel); None disables the
+    /// limit. Exceeding it raises TemplateError ("engine ran out of fuel").
+    #[getter]
+    fn fuel_limit(&self) -> Option<u64> {
+        self.core.borrow().env_options.fuel
+    }
+
+    #[setter]
+    fn set_fuel_limit(&self, v: Option<u64>) {
+        let mut core = self.core.borrow_mut();
+        core.env_options.fuel = v;
+        core.env_gen += 1;
+    }
+
     /// Render the template with the given context dict.
     ///
     /// If jinja_env is provided, its `autoescape`, `filters`, `globals` and
@@ -909,6 +923,50 @@ impl PyDocxTemplate {
         }
         core.init_docx(false).map_err(to_pyerr)?;
         core.render_footnotes(autoescape, &|core, part| {
+            py_to_value(context, core, part, 0).map_err(|e| e.to_string())
+        })
+        .map_err(to_pyerr)
+    }
+
+    /// Render the endnotes part(s) with the given context, updating them in
+    /// the package (no-op when the document has no endnotes part).
+    #[pyo3(signature = (context, jinja_env=None))]
+    fn render_endnotes(
+        &self,
+        context: &Bound<'_, PyAny>,
+        jinja_env: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let mut autoescape = false;
+        let mut core = self.core.borrow_mut();
+        if let Some(env) = jinja_env {
+            if import_jinja_env(&mut core, env)? {
+                autoescape = true;
+            }
+        }
+        core.init_docx(false).map_err(to_pyerr)?;
+        core.render_endnotes(autoescape, &|core, part| {
+            py_to_value(context, core, part, 0).map_err(|e| e.to_string())
+        })
+        .map_err(to_pyerr)
+    }
+
+    /// Render the comments part(s) with the given context, updating them in
+    /// the package (no-op when the document has no comments part).
+    #[pyo3(signature = (context, jinja_env=None))]
+    fn render_comments(
+        &self,
+        context: &Bound<'_, PyAny>,
+        jinja_env: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let mut autoescape = false;
+        let mut core = self.core.borrow_mut();
+        if let Some(env) = jinja_env {
+            if import_jinja_env(&mut core, env)? {
+                autoescape = true;
+            }
+        }
+        core.init_docx(false).map_err(to_pyerr)?;
+        core.render_comments(autoescape, &|core, part| {
             py_to_value(context, core, part, 0).map_err(|e| e.to_string())
         })
         .map_err(to_pyerr)
@@ -2662,6 +2720,10 @@ impl PyCustomProperties {
         })?;
         crate::docmodel::with_core(&self.tpl, py, |core| {
             crate::customprops::refresh_property_field_values(core, name)
+        })
+        .map_err(to_pyerr)?;
+        crate::docmodel::with_core(&self.tpl, py, |core| {
+            crate::customprops::refresh_sdt_values(core, name, &v.text())
         })
         .map_err(to_pyerr)
     }

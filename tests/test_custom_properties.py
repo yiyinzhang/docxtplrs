@@ -268,3 +268,43 @@ def test_refresh_also_covers_headers_and_noop_for_unknown_names():
     tpl.custom_properties["other"] = "x"
     xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
     assert "HQ" in xml and ">x<" not in xml
+
+
+# ---------------- w:sdt content-control sync ----------------
+
+
+def _sdt_doc(multiline=True):
+    ml = ' w:multiLine="1"' if multiline else ""
+    return (
+        '<w:sdt><w:sdtPr><w:alias w:val="dept"/><w:showingPlcHdr/>'
+        f'<w:text{ml}/></w:sdtPr><w:sdtContent><w:p>'
+        '<w:r><w:rPr><w:b/></w:rPr><w:t>placeholder</w:t></w:r>'
+        '<w:r><w:t>second</w:t></w:r>'
+        '</w:p></w:sdtContent></w:sdt>'
+    )
+
+
+def test_sdt_multiline_sync():
+    tpl = tpl_of(_sdt_doc(multiline=True))
+    tpl.custom_properties["dept"] = "  A\nB  "
+    xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
+    # placeholder marker and placeholder formatting removed, value set
+    assert "showingPlcHdr" not in xml
+    assert ">A</w:t>" in xml and ">B</w:t>" in xml
+    assert "<w:br/>" in xml
+    assert "placeholder" not in xml and "second" not in xml
+
+
+def test_sdt_single_line_sync():
+    tpl = tpl_of(_sdt_doc(multiline=False))
+    tpl.custom_properties["dept"] = "A\nB"
+    xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
+    assert ">A B</w:t>" in xml
+    assert "<w:br/>" not in xml
+
+
+def test_sdt_alias_mismatch_untouched():
+    tpl = tpl_of(_sdt_doc())
+    tpl.custom_properties["other"] = "X"
+    xml = read_docx_part(saved_bytes(tpl), "word/document.xml")
+    assert "placeholder" in xml and "second" in xml

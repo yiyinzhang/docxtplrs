@@ -529,6 +529,22 @@ impl Package {
                 f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
                 EntryData::Ready(buf.into())
             };
+            // normalize non-standard namespace prefixes (WPS/LibreOffice
+            // exports) to the canonical ones the engine matches literally
+            let data = if let EntryData::Ready(buf) = &data {
+                if name.ends_with(".xml") || name.ends_with(".rels") {
+                    let enc = detect_encoding(buf);
+                    let text = decode_part(buf);
+                    match crate::nsnormalize::normalize(&text) {
+                        Some(normalized) => EntryData::Ready(encode_part_owned(normalized, &enc).into()),
+                        None => data,
+                    }
+                } else {
+                    data
+                }
+            } else {
+                data
+            };
             index.insert(name.clone(), entries.len());
             entries.push(Entry {
                 name,

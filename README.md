@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/docxtplrs.svg)](https://crates.io/crates/docxtplrs)
 [![docs.rs](https://docs.rs/docxtplrs/badge.svg)](https://docs.rs/docxtplrs)
 [![license](https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg)](https://github.com/yiyinzhang/docxtplrs)
-[![tests](https://img.shields.io/badge/tests-593%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
+[![tests](https://img.shields.io/badge/tests-604%20passed-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![coverage](https://img.shields.io/badge/coverage-86%25-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 [![crosscheck](https://img.shields.io/badge/crosscheck-ALL%20MATCH-brightgreen.svg)](https://github.com/yiyinzhang/docxtplrs)
 
@@ -22,7 +22,7 @@ docx 的 zip/XML 处理、模板预处理、表格修复、关系管理、文档
 
 > ⚠️ Vibecoding project / AI 结对编写项目：written by an AI (Kimi Code) with the user,
 > without line-by-line human review / 未经人工逐行审查。Verified by the official docxtpl
-> test suite (32 real-world templates) + 593 in-house tests / 已通过官方套件与 593 个自建测试，
+> test suite (32 real-world templates) + 604 in-house tests / 已通过官方套件与 604 个自建测试，
 > but evaluate before production use / 生产使用前请自行评估。
 
 ## Quick start / 快速开始
@@ -83,7 +83,7 @@ tpl.save("out.docx")
   (`{{ var }}`, `{%tr %}`/`{%tc %}`/`{%p %}`, `RichText`, `InlineImage`,
   `Subdoc`, ...) mirror docxtpl; migrating is usually just changing the import.
   Verified against the official docxtpl test suite (32 real-world templates),
-  593 in-house tests, plus automated output cross-checking against docxtpl
+  604 in-house tests, plus automated output cross-checking against docxtpl
   itself (`tests/crosscheck.py`).
 - **One engine, two languages** — the same renderer is available as a native
   Rust crate, so Rust services/CLIs can render docx templates with no Python
@@ -235,7 +235,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.4", default-features = false }  # pure Rust: no PyO3/libpython
+docxtplrs = { version = "0.3.5", default-features = false }  # pure Rust: no PyO3/libpython
 minijinja = "2"
 ```
 
@@ -381,6 +381,7 @@ uv pip install target/wheels/*.whl                     # local install
 | `{% trans %}` / `{% pluralize %}` | i18n (after `tpl.install_gettext("zh.mo")`) |
 | `{% include %}` / `{% import %}` | includes (after `tpl.set_template_loader(fn)`) |
 | headers / footers / footnotes / doc properties | rendered as well (images can be inserted into headers) |
+| endnotes / comments | also rendered (beyond docxtpl, which only renders footnotes) |
 
 Full render example:
 
@@ -480,7 +481,9 @@ tpl.save("out.docx")                         # or io.BytesIO()
   package relationship) is created on first write when missing. Assigning a
   property also refreshes the cached result of matching DOCPROPERTY fields in
   body and headers/footers (the field machinery is kept), so direct-to-PDF
-  exports show the new value without a manual field update.
+  exports show the new value without a manual field update. Plain-text
+  content controls (`w:sdt` with a matching `w:alias`) are updated too
+  (multiLine controls get one line per `w:br`, placeholders removed).
 - `RichText`/`R`, `RichTextParagraph`/`RP`, `Listing`, `InlineImage`, `Subdoc`
   (`RichText.xml` is assignable; `InlineImage` exposes its constructor
   arguments — `tpl`/`image_descriptor`/`width`/`height`/`anchor`/`title`/
@@ -594,6 +597,9 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
   datetime/date/timedelta arithmetic via `days_between(a, b)`,
   `add_days(d, n)`, `add_timedelta(d, days=..., hours=...)`; ordering
   comparisons (`<`/`>`) work directly on wrapped Python objects
+- **resource limits**: `tpl.fuel_limit = N` caps template execution at N
+  minijinja instructions (DoS protection for untrusted templates); exceeding
+  it raises `TemplateError` ("engine ran out of fuel"). `None` means unlimited
 - **Python object interop**: attribute/item access, method calls, iteration,
   `__len__` truthiness, `__eq__/__lt__` comparisons, `__html__()` protocol,
   dict insertion-order iteration, i128 big integers, `True/False/None` rendered
@@ -602,7 +608,7 @@ Engine-level extras beyond stock minijinja, so jinja2-style templates work as-is
 #### Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 593 unit tests
+.venv/bin/python -m pytest tests/ -q          # 604 unit tests
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # needs crosscheck group
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -638,6 +644,10 @@ with `llvm-cov`.
 
 **Behavioral differences (equal or better outcomes)**
 
+- Non-standard namespace prefixes (WPS / LibreOffice / Google Docs exports)
+  are normalized at package load: elements and attributes using a known Word
+  namespace URI with a non-standard prefix (e.g. `ns0:`) or a default
+  namespace are rewritten to the canonical `w:`/`r:`/... prefixes.
 - Malformed-XML recovery: non-namespace `<` is escaped into text (producing
   schema-valid documents), unlike lxml recover which swallows text into unknown
   elements; text like `a<b` is treated as a tag by both.
@@ -698,7 +708,7 @@ with `llvm-cov`.
   复现——引用数字前请用你自己的模板复测；引擎内部优化见[性能](#性能)。
 - **无缝替代**：Python API 与模板语法（`{{ var }}`、`{%tr %}`/`{%tc %}`/`{%p %}`、
   `RichText`、`InlineImage`、`Subdoc` 等）与 docxtpl 几乎完全一致，迁移通常只需改一行 import。
-  已通过 docxtpl 官方测试套件（32 个真实模板）、593 个自建测试，并有与 docxtpl 输出自动
+  已通过 docxtpl 官方测试套件（32 个真实模板）、604 个自建测试，并有与 docxtpl 输出自动
   交叉比对的工具（`tests/crosscheck.py`）。
 - **一个引擎，两种语言**：同一渲染器同时提供原生 Rust crate，Rust 服务/CLI 可以完全不
   经过 Python 渲染 docx 模板。
@@ -808,7 +818,7 @@ debug 构建 + CPython 3.13 实测（除特别注明外），release 构建会�
 
 ```toml
 [dependencies]
-docxtplrs = { version = "0.3.4", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
+docxtplrs = { version = "0.3.5", default-features = false }  # 纯 Rust：不依赖 PyO3/libpython
 minijinja = "2"
 ```
 
@@ -949,6 +959,7 @@ uv pip install target/wheels/*.whl                     # 本地安装
 | `{% trans %}` / `{% pluralize %}` | i18n（先 `tpl.install_gettext("zh.mo")`） |
 | `{% include %}` / `{% import %}` | 包含（先 `tpl.set_template_loader(fn)`） |
 | 页眉 / 页脚 / 脚注 / 文档属性 | 同样会被渲染（图片可插入页眉） |
+| 尾注 / 批注 | 也会被渲染（超出上游：上游仅渲染 footnotes） |
 
 完整渲染示例：
 
@@ -1038,7 +1049,8 @@ tpl.save("out.docx")                         # 或 io.BytesIO()
   Python 类型。支持 `in`/`len()`/迭代/`del`/`get/keys/values/items`；
   文档没有 custom.xml 时首次写入会自动创建（含 content-type override 与包关系）。
   给属性赋值还会同步刷新正文与页眉页脚中匹配的 DOCPROPERTY 域的缓存值
-  （保留域结构），无需手动刷新域即可直接转 PDF。
+  （保留域结构），无需手动刷新域即可直接转 PDF。纯文本内容控件
+  （`w:sdt`，alias 匹配）也会同步更新（multiLine 时按 `w:br` 分行，占位符清除）。
 - `RichText`/`R`、`RichTextParagraph`/`RP`、`Listing`、`InlineImage`、`Subdoc`
   （`RichText.xml` 可直接赋值；`InlineImage` 的构造参数——`tpl`/
   `image_descriptor`/`width`/`height`/`anchor`/`title`/`descr`——可只读取回；
@@ -1143,6 +1155,9 @@ tpl.render(context, jinja_env=env)
   原生浮点以便算术运算（有损，见限制）；datetime/date/timedelta 算术经
   `days_between(a, b)`、`add_days(d, n)`、`add_timedelta(d, days=..., hours=...)`；
   包装对象的 `<`/`>` 比较可直接使用
+- **资源限额**：`tpl.fuel_limit = N` 将模板执行限制在 N 条 minijinja 指令内
+  （不可信模板的防 DoS 手段）；超限抛 `TemplateError`（"engine ran out of fuel"），
+  `None` 表示不限
 - **Python 对象互操作**：属性/下标访问、方法调用、迭代、`__len__` 真值、
   `__eq__/__lt__` 比较、`__html__()` 协议、dict 插入序迭代、i128 大整数、
   `True/False/None` 按 Python 风格渲染、`in` 包含运算
@@ -1150,7 +1165,7 @@ tpl.render(context, jinja_env=env)
 #### 测试
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 593 个单元测试
+.venv/bin/python -m pytest tests/ -q          # 604 个单元测试
 .venv/bin/python tests/crosscheck.py docxtplrs > /tmp/rs.json
 .venv/bin/python tests/crosscheck.py docxtpl > /tmp/ref.json   # 需要 crosscheck 依赖组
 .venv/bin/python tests/crosscheck.py compare /tmp/ref.json /tmp/rs.json
@@ -1181,6 +1196,9 @@ tpl.render(context, jinja_env=env)
 
 **行为差异（结果相当或更好）**
 
+- 非标准命名空间前缀（WPS / LibreOffice / Google Docs 导出）在包加载时归一化：
+  使用已知 Word 命名空间 URI 但前缀非标准（如 `ns0:`）或使用默认命名空间的
+  元素与属性，统一改写为规范的 `w:`/`r:` 等前缀。
 - 非法 XML 容错：非命名空间的 `<` 会被转义为文本（产出 schema 合法的文档），而 lxml
   recover 会把文本吞进未知元素；`a<b` 这类文本两边都按标签处理。
 - `== true` / `== none` 比较在编译前改写为等义的自定义测试（精确的 Python 相等语义，
@@ -1220,7 +1238,7 @@ tpl.render(context, jinja_env=env)
 ```
 src/            Rust sources (17 modules, see AGENTS.md)   Rust 源码
 python/         Python package shell (__init__ + __main__ CLI)
-tests/          593 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
+tests/          604 tests + crosscheck/compare/benchmark    测试、交叉验证与基准
 examples/       render.rs (Rust API), patch_dbg.rs (large-doc debugging), bench.rs (stage timings)
 AGENTS.md       Notes for AI coding assistants              给 AI 助手的项目说明
 ```

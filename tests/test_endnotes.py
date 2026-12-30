@@ -83,3 +83,61 @@ def test_endnotes_copied_when_master_has_none():
     assert "endnotes.xml" in rels and ENDNOTES_RT in rels
     ct = read_docx_part(data, "[Content_Types].xml")
     assert "endnotes+xml" in ct
+
+
+# ---------------- endnotes / comments Jinja rendering ----------------
+
+COMMENTS_RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+
+
+def _endnotes_doc():
+    return make_docx(
+        tp("{{ v }}"),
+        extra_doc_rels=[("rIdE", ENDNOTES_RT, "endnotes.xml")],
+        extra_files={"word/endnotes.xml": endnotes_xml((2, "end {{ v }}")).encode()},
+    )
+
+
+def _comments_doc():
+    comments = (
+        XML_DECL
+        + f'<w:comments {NSDECL}><w:comment w:id="1" w:author="A">'
+        + "<w:p><w:r><w:t>c {{ v }}</w:t></w:r></w:p></w:comment></w:comments>"
+    )
+    return make_docx(
+        tp("x"),
+        extra_doc_rels=[("rIdC", COMMENTS_RT, "comments.xml")],
+        extra_files={"word/comments.xml": comments.encode()},
+    )
+
+
+def test_endnotes_rendering():
+    tpl = DocxTemplate(io.BytesIO(_endnotes_doc()))
+    tpl.render({"v": "X"})
+    out = io.BytesIO()
+    tpl.save(out)
+    assert "end X" in read_docx_part(out.getvalue(), "word/endnotes.xml")
+
+
+def test_render_endnotes_method():
+    tpl = DocxTemplate(io.BytesIO(_endnotes_doc()))
+    tpl.render_endnotes({"v": "Y"})
+    out = io.BytesIO()
+    tpl.save(out)
+    assert "end Y" in read_docx_part(out.getvalue(), "word/endnotes.xml")
+
+
+def test_comments_rendering():
+    tpl = DocxTemplate(io.BytesIO(_comments_doc()))
+    tpl.render({"v": "Z"})
+    out = io.BytesIO()
+    tpl.save(out)
+    assert "c Z" in read_docx_part(out.getvalue(), "word/comments.xml")
+
+
+def test_render_comments_method():
+    tpl = DocxTemplate(io.BytesIO(_comments_doc()))
+    tpl.render_comments({"v": "W"})
+    out = io.BytesIO()
+    tpl.save(out)
+    assert "c W" in read_docx_part(out.getvalue(), "word/comments.xml")

@@ -260,3 +260,22 @@ def test_datetime_helpers():
     assert text_of(render_xml(tp("{{ add_timedelta(dt, hours=2).strftime('%H:%M') }}"), ctx)) == "14:00"
     # ordering comparisons already work through PyWrapper.rich_compare
     assert text_of(render_xml(tp("{% if start < end %}LT{% endif %}"), ctx)) == "LT"
+
+
+# ---------------- fuel limit ----------------
+
+
+def test_fuel_limit():
+    tpl = DocxTemplate(io.BytesIO(make_docx(tp("{% for i in range(1000) %}x{% endfor %}"))))
+    tpl.fuel_limit = 50
+    assert tpl.fuel_limit == 50
+    with pytest.raises(TemplateError) as exc:
+        tpl.render({})
+    assert "fuel" in str(exc.value).lower()
+    # raising the limit lets the same template through
+    tpl.fuel_limit = None
+    assert tpl.fuel_limit is None
+    tpl.render({})
+    out = io.BytesIO()
+    tpl.save(out)
+    assert "x" in read_docx_part(out.getvalue(), "word/document.xml")

@@ -41,7 +41,8 @@ impl CustomValue {
         }
     }
 
-    fn text(&self) -> String {
+    /// Plain-text form of the value (used for sdt content updates).
+    pub fn text(&self) -> String {
         match self {
             CustomValue::Str(s) => s.clone(),
             CustomValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
@@ -251,6 +252,214 @@ fn prop_value<'a>(props: &'a [(String, String)], name: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
+/// Update plain-text content controls (w:sdt) whose w:alias matches `name`,
+/// following docxcompose StructuredDocumentTags.set_text: only controls with
+/// w:sdtPr/w:text are touched; the first run is kept (its rPr preserved,
+/// unless a placeholder is showing), other runs removed; multiLine controls
+/// get one w:t per line separated by w:br, single-line controls get spaces.
+pub fn refresh_sdt_values(core: &mut TplCore, name: &str, value: &str) -> Result<(), String> {
+    let parts = property_field_parts(core);
+    for part in parts {
+        if core
+            .package
+            .as_ref()
+            .and_then(|p| p.get_string(&part))
+            .is_none()
+        {
+            continue;
+        }
+        let changed = {
+            let dom = core.part_dom(&part)?;
+            let mut changed = false;
+            sdt_in_element(&mut dom.root, name, value, &mut changed);
+            changed
+        };
+        if changed {
+            core.mark_part_dirty(&part);
+        }
+    }
+    Ok(())
+}
+
+/// (document, header*, footer*) parts that may contain DOCPROPERTY fields or
+/// content controls.
+fn property_field_parts(core: &mut TplCore) -> Vec<String> {
+    let mut parts: Vec<String> = vec![DOCUMENT_PART.to_string()];
+    if let Some(pkg) = core.package.as_ref() {
+        for e in &pkg.entries {
+            if (e.name.starts_with("word/header") || e.name.starts_with("word/footer"))
+                && e.name.ends_with(".xml")
+            {
+                parts.push(e.name.clone());
+            }
+        }
+    }
+    parts
+}
+
+fn sdt_at_path<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
+    let mut cur = root;
+    for &i in path {
+        cur = cur
+            .children
+            .iter()
+            .filter_map(|c| match c {
+                Node::Elem(e) => Some(e),
+                _ => None,
+            })
+            .nth(i)?;
+    }
+    Some(cur)
+}
+
+fn sdt_at_path_mut<'a>(root: &'a mut Element, path: &[usize]) -> Option<&'a mut Element> {
+    let mut cur = root;
+    for &i in path {
+        cur = cur
+            .children
+            .iter_mut()
+            .filter_map(|c| match c {
+                Node::Elem(e) => Some(e),
+                _ => None,
+            })
+            .nth(i)?;
+    }
+    Some(cur)
+}
+
+fn sdt_remove_at_path(root: &mut Element, path: &[usize]) {
+    if path.is_empty() {
+        return;
+    }
+    let (parent, last) = path.split_at(path.len() - 1);
+    if let Some(p) = sdt_at_path_mut(root, parent) {
+        let idx = last[0];
+        if let Some(pos) = p
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Node::Elem(_)))
+            .map(|(i, _)| i)
+            .nth(idx)
+        {
+            p.children.remove(pos);
+        }
+    }
+}
+
+fn collect_run_paths(root: &Element, base: &[usize], out: &mut Vec<Vec<usize>>) {
+    let mut idx = 0usize;
+    for c in &root.children {
+        let Node::Elem(e) = c else { continue };
+        let mut p = base.to_vec();
+        p.push(idx);
+        if e.name == "w:r" {
+            out.push(p.clone());
+        }
+        collect_run_paths(e, &p, out);
+        idx += 1;
+    }
+}
+
+fn sdt_in_element(el: &mut Element, name: &str, value: &str, changed: &mut bool) {
+    for i in 0..el.children.len() {
+        let is_sdt = match &el.children[i] {
+            Node::Elem(e) if e.name == "w:sdt" => e
+                .find("w:sdtPr")
+                .and_then(|pr| pr.find("w:alias"))
+                .and_then(|a| a.get_attr("w:val"))
+                .map(|v| v == name)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if is_sdt {
+            if let Node::Elem(sdt) = &mut el.children[i] {
+                if update_sdt(sdt, value) {
+                    *changed = true;
+                }
+            }
+        }
+    }
+    for c in el.children.iter_mut() {
+        if let Node::Elem(e) = c {
+            sdt_in_element(e, name, value, changed);
+        }
+    }
+}
+
+/// docxcompose set_text for one matching w:sdt; false when not a plain-text
+/// control or it has no runs to update.
+fn update_sdt(sdt: &mut Element, value: &str) -> bool {
+    let (multiline, showing_placeholder) = {
+        let Some(pr) = sdt.find("w:sdtPr") else { return false };
+        let Some(text_el) = pr.find("w:text") else { return false };
+        (
+            text_el.get_attr("w:multiLine").is_some(),
+            pr.find("w:showingPlcHdr").is_some(),
+        )
+    };
+    let Some(content) = sdt.find("w:sdtContent") else { return false };
+    let mut run_paths = Vec::new();
+    collect_run_paths(content, &[], &mut run_paths);
+    if run_paths.is_empty() {
+        return false;
+    }
+    let text = value.trim().to_string();
+    let text = if multiline {
+        text
+    } else {
+        text.replace('\n', " ")
+    };
+    // drop the placeholder marker (and the placeholder run's formatting)
+    if showing_placeholder {
+        if let Some(pr) = sdt.find_mut("w:sdtPr") {
+            pr.children.retain(|c| !matches!(c, Node::Elem(e) if e.name == "w:showingPlcHdr"));
+        }
+        if let Some(first) = sdt_at_path_mut(sdt, &{
+            let mut p = vec![];
+            let idx = sdt
+                .children
+                .iter()
+                .filter_map(|c| match c {
+                    Node::Elem(e) => Some(e),
+                    _ => None,
+                })
+                .position(|e| e.name == "w:sdtContent")
+                .unwrap_or(0);
+            p.push(idx);
+            p.extend(run_paths[0].clone());
+            p
+        }) {
+            first.children.retain(|c| !matches!(c, Node::Elem(e) if e.name == "w:rPr"));
+        }
+    }
+    // remove every run except the first (reverse order keeps paths valid)
+    for path in run_paths[1..].iter().rev() {
+        if let Some(content) = sdt.find_mut("w:sdtContent") {
+            sdt_remove_at_path(content, path);
+        }
+    }
+    // clean the first run except rPr, then append the new lines
+    let Some(content) = sdt.find_mut("w:sdtContent") else { return false };
+    let Some(first) = sdt_at_path_mut(content, &run_paths[0]) else {
+        return false;
+    };
+    first
+        .children
+        .retain(|c| matches!(c, Node::Elem(e) if e.name == "w:rPr"));
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (i, line) in lines.iter().enumerate() {
+        let mut t = Element::new("w:t");
+        t.set_attr("xml:space", "preserve");
+        t.children.push(Node::Text(line.to_string()));
+        first.children.push(Node::Elem(t));
+        if i + 1 < lines.len() {
+            first.children.push(Node::Elem(Element::new("w:br")));
+        }
+    }
+    true
+}
+
 /// Refresh the cached result of DOCPROPERTY fields naming `name` in the body
 /// and header/footer parts, keeping the field machinery intact (Word can
 /// still update it later). Called after `set_property` so direct-to-PDF
@@ -263,16 +472,7 @@ pub fn refresh_property_field_values(core: &mut TplCore, name: &str) -> Result<(
     })() else {
         return Ok(());
     };
-    let mut parts: Vec<String> = vec![DOCUMENT_PART.to_string()];
-    if let Some(pkg) = core.package.as_ref() {
-        for e in &pkg.entries {
-            if (e.name.starts_with("word/header") || e.name.starts_with("word/footer"))
-                && e.name.ends_with(".xml")
-            {
-                parts.push(e.name.clone());
-            }
-        }
-    }
+    let parts = property_field_parts(core);
     for part in parts {
         if core
             .package

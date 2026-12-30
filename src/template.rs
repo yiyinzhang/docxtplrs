@@ -150,6 +150,9 @@ pub struct EnvOptions {
     pub keep_trailing_newline: Option<bool>,
     /// "lenient" | "chainable" | "semistrict" | "strict"
     pub undefined_behavior: Option<String>,
+    /// Instruction budget for one template render (minijinja fuel); None
+    /// means unlimited.
+    pub fuel: Option<u64>,
 }
 
 /// placeholder token for a deferred value inside rendered xml
@@ -414,6 +417,8 @@ impl TplCore {
         // core properties always render without autoescape (docxtpl parity)
         self.render_properties(ctx_once)?;
         self.render_footnotes(autoescape, ctx_once)?;
+        self.render_endnotes(autoescape, ctx_once)?;
+        self.render_comments(autoescape, ctx_once)?;
 
         // like docxcompose's renumber_nvpicpr_ids: when subdocs were merged,
         // make pic:cNvPr ids unique (body first, then headers/footers). The
@@ -754,12 +759,28 @@ impl TplCore {
     }
 
     pub fn render_footnotes(&mut self, autoescape: bool, make_ctx: &CtxFn) -> Result<(), String> {
+        self.render_note_parts(rel_type::FOOTNOTES, autoescape, make_ctx)
+    }
+
+    /// Render endnotes.xml with the given context, updating it in the
+    /// package (no-op when the document has no endnotes part).
+    pub fn render_endnotes(&mut self, autoescape: bool, make_ctx: &CtxFn) -> Result<(), String> {
+        self.render_note_parts(rel_type::ENDNOTE, autoescape, make_ctx)
+    }
+
+    /// Render comments.xml with the given context, updating it in the
+    /// package (no-op when the document has no comments part).
+    pub fn render_comments(&mut self, autoescape: bool, make_ctx: &CtxFn) -> Result<(), String> {
+        self.render_note_parts(rel_type::COMMENTS, autoescape, make_ctx)
+    }
+
+    fn render_note_parts(&mut self, rel: &str, autoescape: bool, make_ctx: &CtxFn) -> Result<(), String> {
         let rels = match &self.package {
             Some(p) => p.rels(DOCUMENT_PART),
             None => return Ok(()),
         };
         let parts: Vec<String> = rels
-            .by_type(rel_type::FOOTNOTES)
+            .by_type(rel)
             .filter(|r| !r.is_external)
             .map(|r| resolve_target(DOCUMENT_PART, &r.target))
             .collect();
@@ -1066,6 +1087,9 @@ pub fn make_env(autoescape: bool, core: &TplCore) -> Environment<'static> {
             "semistrict" => minijinja::UndefinedBehavior::SemiStrict,
             _ => minijinja::UndefinedBehavior::Lenient,
         });
+    }
+    if let Some(fuel) = core.env_options.fuel {
+        env.set_fuel(Some(fuel));
     }
     // jinja2 exposes Python str methods on template strings; emulate the
     // common ones for minijinja values.
